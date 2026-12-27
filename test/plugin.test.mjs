@@ -2,7 +2,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Config, apply } from '../index.js'
 
-function createRef(value) {
+const OK_MODEL_INFO = {
+  id: 'model-1',
+  name: 'Model One',
+  reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'max', name: 'Max' }], defaultEffort: 'high' },
+}
+
+function createRef(value, options = {}) {
   const listeners = new Set()
   return {
     get: () => value,
@@ -12,7 +18,10 @@ function createRef(value) {
     },
     subscribe(listener) {
       listeners.add(listener)
-      return () => { listeners.delete(listener) }
+      return () => {
+        listeners.delete(listener)
+        if (options.failUnsubscribe === true) throw new Error(`unsubscribe failed for ${options.label ?? 'ref'}`)
+      }
     },
   }
 }
@@ -21,19 +30,23 @@ function createRole(enabled = true) {
   return { enabled, provider: '', model: '', reasoningEffort: '' }
 }
 
-function createConfig() {
+function createConfig(options = {}) {
+  const ref = (value, label) => createRef(value, {
+    failUnsubscribe: options.failUnsubscribe === true,
+    label,
+  })
   return {
-    enabled: createRef(true),
-    delegationMode: createRef('balanced'),
-    maxParallel: createRef(4),
-    orchestratorModel: createRef({ provider: '', model: '', reasoningEffort: '' }),
-    roles: createRef({
+    enabled: ref(true, 'enabled'),
+    delegationMode: ref('balanced', 'delegationMode'),
+    maxParallel: ref(4, 'maxParallel'),
+    orchestratorModel: ref({ provider: '', model: '', reasoningEffort: '' }, 'orchestratorModel'),
+    roles: ref({
       architect: createRole(),
       implementer: createRole(),
       reviewer: createRole(),
       researcher: createRole(),
-    }),
-    customInstructions: createRef(''),
+    }, 'roles'),
+    customInstructions: ref('', 'customInstructions'),
   }
 }
 
@@ -44,13 +57,40 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function createAgent(id = 'root-1', header = { origin: undefined, parentSession: undefined }) {
+function flush() {
+  return new Promise(resolve => setImmediate(resolve))
+}
+
+function hasWarning(host, pattern) {
+  return host.warnings.some(args => pattern.test(args.map(value => (
+    value instanceof Error ? value.message : String(value)
+  )).join(' ')))
+}
+
+function createAgent(id = 'root-1', header = { origin: undefined, parentSession: undefined }, options = {}) {
   const sections = new Map()
   const selected = []
   const disposers = []
+  const sessionHeader = { isSeeded: false, ...header }
+  const agentOptions = options.agentOptions ?? {}
+  const requestHeader = options.requestHeader
+  let recordedSelection = options.selectedModel
+  const optionsRoute = () => {
+    const provider = typeof agentOptions.provider === 'string' ? agentOptions.provider : ''
+    const model = typeof agentOptions.model === 'string' ? agentOptions.model : ''
+    if (provider === '' || model === '') return undefined
+    const reasoningEffort = typeof agentOptions.reasoningEffort === 'string' ? agentOptions.reasoningEffort : ''
+    return { provider, model, ...(reasoningEffort === '' ? {} : { reasoningEffort }) }
+  }
   const agent = {
     id,
-    session: { header },
+    options: agentOptions,
+    session: {
+      header: sessionHeader,
+      requestHeader() {
+        return typeof requestHeader === 'function' ? requestHeader() : requestHeader
+      },
+    },
     ctx: {
       effect(callback) {
         const dispose = callback()
@@ -66,12 +106,22 @@ function createAgent(id = 'root-1', header = { origin: undefined, parentSession:
       systemPrompt: {
         section(definition) {
           sections.set(definition.name, definition)
-          return () => { sections.delete(definition.name) }
+          return () => {
+            sections.delete(definition.name)
+            if (options.failSectionDispose === true) throw new Error('section dispose failed')
+          }
         },
       },
     },
     model: {
-      select(selection) { selected.push(selection) },
+      current() {
+        if (recordedSelection !== undefined) return { ...recordedSelection }
+        return optionsRoute()
+      },
+      select(selection) {
+        recordedSelection = { ...selection }
+        selected.push(selection)
+      },
     },
   }
   return {
@@ -90,27 +140,34 @@ function createHost(options = {}) {
   const pending = []
   const agents = []
   const modelCalls = []
-  const okInfo = {
-    id: 'model-1',
-    name: 'Model One',
-    reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'max', name: 'Max' }], defaultEffort: 'high' },
-  }
-  const llm = {
-    async resolveModelInfo(provider, model) {
+  const warnings = []
+  let failNextStart = false
+  let failNextToolUnregister = false
+  const llm = options.llm === false ? undefined : {
+    async resolveModelInfo(provider, model, ...rest) {
       modelCalls.push({ provider, model })
-      if (options.resolveModelInfo) return options.resolveModelInfo(provider, model)
+      if (options.resolveModelInfo) return options.resolveModelInfo(provider, model, ...rest)
       if (provider === 'missing' || model === 'missing') throw new Error('route not registered')
-      return okInfo
+      return OK_MODEL_INFO
     },
   }
   const ctx = {
-    logger: { warn() {} },
-    agents: { list: () => agents.map(entry => entry.agent) },
+    logger: { warn(...args) { warnings.push(args) } },
+    agents: {
+      list: () => agents.map(entry => entry.agent),
+      get: id => agents.map(entry => entry.agent).find(agent => agent.id === id),
+    },
     tools: {
       register(definition) {
         if (tools.has(definition.name)) throw new Error(`duplicate tool ${definition.name}`)
         tools.set(definition.name, definition)
-        return () => { tools.delete(definition.name) }
+        return () => {
+          tools.delete(definition.name)
+          if (failNextToolUnregister) {
+            failNextToolUnregister = false
+            throw new Error('tool unregister failed')
+          }
+        }
       },
     },
     subagents: {
@@ -120,6 +177,10 @@ function createHost(options = {}) {
       },
       async startActivation(spec) {
         starts.push(spec)
+        if (failNextStart) {
+          failNextStart = false
+          throw new Error('start failed')
+        }
         const result = options.deferredStarts === false ? Promise.resolve({ status: 'completed' }) : deferred()
         if (options.deferredStarts !== false) pending.push(result)
         return {
@@ -149,7 +210,7 @@ function createHost(options = {}) {
       }
     },
   }
-  const config = createConfig()
+  const config = createConfig(options)
   apply(ctx, config)
   return {
     ctx,
@@ -159,8 +220,11 @@ function createHost(options = {}) {
     pending,
     agents,
     modelCalls,
-    emit(event, payload) {
-      for (const listener of [...(listeners.get(event) ?? [])]) listener(payload)
+    warnings,
+    failNextStart() { failNextStart = true },
+    failNextToolUnregister() { failNextToolUnregister = true },
+    async emit(event, payload) {
+      for (const listener of [...(listeners.get(event) ?? [])]) await listener(payload)
     },
     dispose() {
       for (const cleanup of [...cleanups].reverse()) cleanup()
@@ -186,11 +250,11 @@ test('Config declares the expected defaults and volatile fields', () => {
   assert.equal(resolved.customInstructions.get(), '')
 })
 
-test('main-chat prompt is installed only for roots and follows configuration', () => {
+test('main-chat prompt is installed only for roots and follows configuration', async () => {
   const host = createHost()
   const root = createAgent()
   host.agents.push(root)
-  host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
   const section = root.sections.get('oh-my-dsh:orchestrator')
   assert.ok(section)
   assert.equal(section.order, 2750)
@@ -210,41 +274,47 @@ test('main-chat prompt is installed only for roots and follows configuration', (
   assert.match(updated, /Keep \{\{literal\}\} braces\./)
 
   const child = createAgent('child-1', { origin: 'subagent', parentSession: 'root-1' })
-  host.emit('agent/created', { agent: child.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: child.agent, source: 'startup' })
   assert.equal(child.sections.has('oh-my-dsh:orchestrator'), false)
 
   const side = createAgent('side-1', { origin: 'side', parentSession: undefined })
-  host.emit('agent/created', { agent: side.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: side.agent, source: 'startup' })
   assert.equal(side.sections.has('oh-my-dsh:orchestrator'), false)
 })
 
-test('orchestrator model is applied only to new main chats', () => {
+test('orchestrator model is applied only to new main chats', async () => {
   const host = createHost()
   const route = { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }
   host.config.orchestratorModel.set(route)
   const fresh = createAgent('fresh')
-  host.emit('agent/created', { agent: fresh.agent, source: 'startup' })
+  host.agents.push(fresh)
+  await host.emit('agent/created', { agent: fresh.agent, source: 'startup' })
   assert.deepEqual(fresh.selected, [route])
+  assert.deepEqual(host.modelCalls, [{ provider: 'opencode-go', model: 'deepseek-v4.1-flash' }])
 
   const resumed = createAgent('resumed')
-  host.emit('agent/created', { agent: resumed.agent, source: 'resume' })
+  host.agents.push(resumed)
+  await host.emit('agent/created', { agent: resumed.agent, source: 'resume' })
   assert.deepEqual(resumed.selected, [])
 
   const child = createAgent('child', { origin: 'subagent', parentSession: 'fresh' })
-  host.emit('agent/created', { agent: child.agent, source: 'startup' })
+  host.agents.push(child)
+  await host.emit('agent/created', { agent: child.agent, source: 'startup' })
   assert.deepEqual(child.selected, [])
 
   host.config.orchestratorModel.set({ provider: '', model: 'ignored', reasoningEffort: '' })
   const incomplete = createAgent('incomplete')
-  host.emit('agent/created', { agent: incomplete.agent, source: 'startup' })
+  host.agents.push(incomplete)
+  await host.emit('agent/created', { agent: incomplete.agent, source: 'startup' })
   assert.deepEqual(incomplete.selected, [])
+  assert.equal(host.modelCalls.length, 1)
 })
 
 test('delegate_role starts a role subagent with its configured route', async () => {
   const host = createHost()
   const root = createAgent()
   host.agents.push(root)
-  host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
   host.config.roles.set({
     architect: { enabled: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
     implementer: createRole(),
@@ -288,7 +358,7 @@ test('inherited role model omits agentOptions and render explains inheritance', 
   const host = createHost()
   const root = createAgent()
   host.agents.push(root)
-  host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
   const tool = host.tools.get('delegate_role')
   const value = await tool.execute(
     { role: 'researcher', task: 'Find the documented configuration path.' },
@@ -304,7 +374,7 @@ test('invalid roles, names, models, and reasoning efforts are rejected', async (
   const host = createHost()
   const root = createAgent()
   host.agents.push(root)
-  host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
   host.config.roles.set({
     architect: { enabled: true, provider: 'missing', model: 'route', reasoningEffort: '' },
     implementer: { enabled: true, provider: 'opencode-go', model: 'model-1', reasoningEffort: 'low' },
@@ -345,7 +415,7 @@ test('delegate_role refuses child agents and disabled max-depth policy', async (
   const root = createAgent()
   const child = createAgent('child-1', { origin: 'subagent', parentSession: 'root-1' })
   host.agents.push(root, child)
-  host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
   const tool = host.tools.get('delegate_role')
   await assert.rejects(
     tool.execute({ role: 'architect', task: 'Nested work.' }, { agent: child.agent, signal: signal() }),
@@ -355,7 +425,7 @@ test('delegate_role refuses child agents and disabled max-depth policy', async (
   const blocked = createHost({ maxDepth: 0 })
   const blockedRoot = createAgent()
   blocked.agents.push(blockedRoot)
-  blocked.emit('agent/created', { agent: blockedRoot.agent, source: 'startup' })
+  await blocked.emit('agent/created', { agent: blockedRoot.agent, source: 'startup' })
   await assert.rejects(
     blocked.tools.get('delegate_role').execute(
       { role: 'architect', task: 'Plan.' },
@@ -366,11 +436,11 @@ test('delegate_role refuses child agents and disabled max-depth policy', async (
   assert.equal(blocked.starts.length, 0)
 })
 
-test('live configuration updates add and remove delegate_role and prompt guidance', () => {
+test('live configuration updates add and remove delegate_role and prompt guidance', async () => {
   const host = createHost()
   const root = createAgent()
   host.agents.push(root)
-  host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
   assert.ok(host.tools.has('delegate_role'))
 
   host.config.enabled.set(false)
@@ -393,4 +463,317 @@ test('live configuration updates add and remove delegate_role and prompt guidanc
   host.dispose()
   assert.equal(root.sections.has('oh-my-dsh:orchestrator'), false)
   assert.equal(host.tools.has('delegate_role'), false)
+})
+
+test('delegation-first guidance names only enabled roles', async () => {
+  const host = createHost()
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  host.config.delegationMode.set('delegate')
+  let text = root.sections.get('oh-my-dsh:orchestrator').text()
+  assert.match(text, /Delegation style: delegation-first/)
+  assert.match(
+    text,
+    /use the architect to plan, the implementer to execute, the reviewer to verify, and the researcher to investigate/,
+  )
+
+  host.config.roles.set({
+    architect: createRole(true),
+    implementer: createRole(false),
+    reviewer: createRole(true),
+    researcher: createRole(false),
+  })
+  text = root.sections.get('oh-my-dsh:orchestrator').text()
+  assert.match(text, /use the architect to plan, and the reviewer to verify/)
+  assert.doesNotMatch(text, /implementer|researcher/)
+
+  host.config.roles.set({
+    architect: createRole(false),
+    implementer: createRole(true),
+    reviewer: createRole(false),
+    researcher: createRole(false),
+  })
+  text = root.sections.get('oh-my-dsh:orchestrator').text()
+  assert.match(text, /use the implementer to execute while/)
+  assert.doesNotMatch(text, /architect|reviewer|researcher/)
+})
+
+test('explicit role routes require the llm service and release their slot', async () => {
+  const host = createHost({ llm: false })
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  host.config.maxParallel.set(1)
+  host.config.roles.set({
+    architect: { enabled: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+    implementer: createRole(),
+    reviewer: createRole(),
+    researcher: createRole(),
+  })
+  const exec = { agent: root.agent, signal: signal() }
+  await assert.rejects(
+    host.tools.get('delegate_role').execute({ role: 'architect', task: 'Plan.' }, exec),
+    /llm service is unavailable/,
+  )
+  assert.equal(host.starts.length, 0)
+
+  host.config.roles.set({
+    architect: createRole(),
+    implementer: createRole(),
+    reviewer: createRole(),
+    researcher: createRole(),
+  })
+  const value = await host.tools.get('delegate_role').execute({ role: 'architect', task: 'Plan again.' }, exec)
+  assert.equal(value.model, 'inherit')
+  assert.equal(host.starts.length, 1)
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+})
+
+test('maxParallel caps concurrent role tasks at 32 and reopens after settlement', async () => {
+  const host = createHost()
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  host.config.maxParallel.set(32)
+  assert.match(root.sections.get('oh-my-dsh:orchestrator').text(), /at most 32 role task/)
+  const tool = host.tools.get('delegate_role')
+  const exec = { agent: root.agent, signal: signal() }
+  const values = await Promise.all(Array.from({ length: 32 }, (_, index) => (
+    tool.execute({ role: 'architect', task: `Task ${index}.` }, exec)
+  )))
+  assert.equal(values.length, 32)
+  assert.equal(host.starts.length, 32)
+  await assert.rejects(
+    tool.execute({ role: 'architect', task: 'Over budget.' }, exec),
+    /concurrency limit reached \(32\/32\)/,
+  )
+  assert.equal(host.starts.length, 32)
+
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+  const after = await tool.execute({ role: 'architect', task: 'After settlement.' }, exec)
+  assert.equal(after.name, 'architect-33')
+  assert.equal(host.starts.length, 33)
+  for (const entry of host.pending.slice(1)) entry.resolve({ status: 'completed' })
+  await flush()
+})
+
+test('failed, rejected, and aborted starts release their concurrency slots', async () => {
+  const host = createHost()
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  host.config.maxParallel.set(1)
+  const tool = host.tools.get('delegate_role')
+  const exec = { agent: root.agent, signal: signal() }
+
+  await tool.execute({ role: 'architect', task: 'First.' }, exec)
+  host.pending[0].reject(new Error('child failed'))
+  await flush()
+
+  host.failNextStart()
+  await assert.rejects(tool.execute({ role: 'architect', task: 'Second.' }, exec), /start failed/)
+
+  const aborted = new AbortController()
+  aborted.abort()
+  await assert.rejects(
+    tool.execute({ role: 'architect', task: 'Third.' }, { agent: root.agent, signal: aborted.signal }),
+    /abort/i,
+  )
+  assert.equal(host.starts.length, 2)
+
+  const value = await tool.execute({ role: 'architect', task: 'Fourth.' }, exec)
+  assert.equal(value.name, 'architect-3')
+  assert.equal(host.starts.length, 3)
+  host.pending[1].resolve({ status: 'completed' })
+  await flush()
+})
+
+test('cancellation during route validation releases the concurrency slot', async () => {
+  const validation = deferred()
+  const host = createHost({ resolveModelInfo: () => validation.promise })
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  host.config.maxParallel.set(1)
+  host.config.roles.set({
+    architect: { enabled: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+    implementer: createRole(),
+    reviewer: createRole(),
+    researcher: createRole(),
+  })
+  const controller = new AbortController()
+  const pending = host.tools.get('delegate_role').execute(
+    { role: 'architect', task: 'Plan slowly.' },
+    { agent: root.agent, signal: controller.signal },
+  )
+  const rejected = assert.rejects(pending, /abort/i)
+  await Promise.resolve()
+  assert.equal(host.starts.length, 0)
+  controller.abort()
+  validation.resolve(OK_MODEL_INFO)
+  await rejected
+  assert.equal(host.starts.length, 0)
+
+  const value = await host.tools.get('delegate_role').execute(
+    { role: 'architect', task: 'Plan now.' },
+    { agent: root.agent, signal: signal() },
+  )
+  assert.equal(value.name, 'architect-1')
+  assert.equal(host.starts.length, 1)
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+})
+
+test('main-chat model validation failures warn and keep the default model', async () => {
+  const host = createHost()
+  host.config.orchestratorModel.set({ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' })
+  const badEffort = createAgent('bad-effort')
+  host.agents.push(badEffort)
+  await host.emit('agent/created', { agent: badEffort.agent, source: 'startup' })
+  assert.deepEqual(badEffort.selected, [])
+  assert.ok(hasWarning(host, /reasoning effort "low" is not offered/))
+
+  host.config.orchestratorModel.set({ provider: 'missing', model: 'route', reasoningEffort: '' })
+  const missingProvider = createAgent('missing-provider')
+  host.agents.push(missingProvider)
+  await host.emit('agent/created', { agent: missingProvider.agent, source: 'startup' })
+  assert.deepEqual(missingProvider.selected, [])
+  assert.ok(hasWarning(host, /could not apply the configured main-chat model \(missing\/route\): route not registered/))
+
+  const noLlm = createHost({ llm: false })
+  noLlm.config.orchestratorModel.set({ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' })
+  const fallback = createAgent('fallback')
+  noLlm.agents.push(fallback)
+  await noLlm.emit('agent/created', { agent: fallback.agent, source: 'startup' })
+  assert.deepEqual(fallback.selected, [])
+  assert.ok(hasWarning(noLlm, /llm service is unavailable/))
+})
+
+test('main-chat model waits for validation and respects fresh default options', async () => {
+  const validation = deferred()
+  const host = createHost({ resolveModelInfo: () => validation.promise })
+  const route = { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }
+  host.config.orchestratorModel.set(route)
+  const fresh = createAgent('fresh', undefined, {
+    agentOptions: { provider: 'default-provider', model: 'default-model', reasoningEffort: 'high' },
+  })
+  host.agents.push(fresh)
+  const emission = host.emit('agent/created', { agent: fresh.agent, source: 'startup' })
+  await Promise.resolve()
+  assert.equal(host.modelCalls.length, 1)
+  assert.deepEqual(fresh.selected, [])
+  validation.resolve(OK_MODEL_INFO)
+  await emission
+  assert.deepEqual(fresh.selected, [route])
+})
+
+test('main-chat model is not applied over an already specified chat model', async () => {
+  const host = createHost()
+  const route = { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }
+  host.config.orchestratorModel.set(route)
+  const seeded = createAgent('seeded', { isSeeded: true })
+  const recorded = createAgent('recorded', undefined, {
+    agentOptions: { provider: 'base', model: 'base-model' },
+    selectedModel: { provider: 'chosen', model: 'chosen-model' },
+  })
+  const requested = createAgent('requested', undefined, {
+    requestHeader: { config: { provider: 'base', model: 'base-model' } },
+  })
+  host.agents.push(seeded, recorded, requested)
+  await host.emit('agent/created', { agent: seeded.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: recorded.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: requested.agent, source: 'startup' })
+  assert.deepEqual(seeded.selected, [])
+  assert.deepEqual(recorded.selected, [])
+  assert.deepEqual(requested.selected, [])
+  assert.equal(host.modelCalls.length, 0)
+})
+
+test('delegate_role unregisters and re-registers on live configuration changes', async () => {
+  const host = createHost()
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  const initial = host.tools.get('delegate_role')
+  host.config.enabled.set(false)
+  assert.equal(host.tools.has('delegate_role'), false)
+  host.config.enabled.set(true)
+  const reenabled = host.tools.get('delegate_role')
+  assert.ok(reenabled)
+  assert.notEqual(reenabled, initial)
+
+  host.config.roles.set({
+    architect: createRole(false),
+    implementer: createRole(),
+    reviewer: createRole(false),
+    researcher: createRole(false),
+  })
+  const narrowed = host.tools.get('delegate_role')
+  assert.notEqual(narrowed, reenabled)
+  assert.deepEqual(narrowed.parameters.properties.role.enum, ['implementer'])
+  const value = await narrowed.execute({ role: 'implementer', task: 'Do the work.' }, { agent: root.agent, signal: signal() })
+  assert.equal(value.name, 'implementer-1')
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+
+  host.config.roles.set({
+    architect: createRole(false),
+    implementer: createRole(false),
+    reviewer: createRole(false),
+    researcher: createRole(false),
+  })
+  assert.equal(host.tools.has('delegate_role'), false)
+  host.config.roles.set({
+    architect: createRole(false),
+    implementer: createRole(),
+    reviewer: createRole(false),
+    researcher: createRole(false),
+  })
+  assert.ok(host.tools.has('delegate_role'))
+  assert.deepEqual(host.tools.get('delegate_role').parameters.properties.role.enum, ['implementer'])
+
+  host.dispose()
+  assert.equal(host.tools.has('delegate_role'), false)
+  host.config.enabled.set(false)
+  host.config.enabled.set(true)
+  assert.equal(host.tools.has('delegate_role'), false)
+})
+
+test('cleanup failures are logged and do not stop remaining cleanup', async () => {
+  const watchers = createHost({ failUnsubscribe: true })
+  const watchedRoot = createAgent('watched')
+  watchers.agents.push(watchedRoot)
+  await watchers.emit('agent/created', { agent: watchedRoot.agent, source: 'startup' })
+  assert.doesNotThrow(() => watchers.dispose())
+  assert.ok(hasWarning(watchers, /failed to stop watching orchestration settings/))
+  assert.equal(watchers.tools.has('delegate_role'), false)
+
+  const sectionHost = createHost()
+  const sectionRoot = createAgent('section', undefined, { failSectionDispose: true })
+  sectionHost.agents.push(sectionRoot)
+  await sectionHost.emit('agent/created', { agent: sectionRoot.agent, source: 'startup' })
+  assert.doesNotThrow(() => sectionHost.dispose())
+  assert.ok(hasWarning(sectionHost, /failed to remove the orchestrator prompt from an agent/))
+  assert.equal(sectionRoot.sections.has('oh-my-dsh:orchestrator'), false)
+
+  const toolHost = createHost()
+  const toolRoot = createAgent('tool')
+  toolHost.agents.push(toolRoot)
+  await toolHost.emit('agent/created', { agent: toolRoot.agent, source: 'startup' })
+  toolHost.failNextToolUnregister()
+  toolHost.config.roles.set({
+    architect: createRole(true),
+    implementer: createRole(),
+    reviewer: createRole(false),
+    researcher: createRole(),
+  })
+  assert.ok(hasWarning(toolHost, /failed to unregister delegate_role/))
+  assert.deepEqual(
+    toolHost.tools.get('delegate_role').parameters.properties.role.enum,
+    ['architect', 'implementer', 'researcher'],
+  )
+  toolHost.dispose()
 })

@@ -52,7 +52,7 @@ dsh plugin --profile web add .
 4. 开发时可运行以下测试：
 
 ```sh
-node --test test/plugin.test.mjs
+pnpm test
 ```
 
 ### 更新与卸载

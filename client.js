@@ -16,7 +16,6 @@ window.__ModuleLoader__.load({
     const FORM_NAMESPACE = 'oh-my-dsh'
     const LOCALE_NAMESPACE = 'oh-my-dsh:settings'
     const ROLE_IDS = ['architect', 'implementer', 'reviewer', 'researcher']
-    const TOP_FIELDS = ['enabled', 'delegationMode', 'maxParallel', 'orchestratorModel', 'roles', 'customInstructions']
     const MAX_PARALLEL = 32
     const MAX_INSTRUCTIONS = 10000
 
@@ -96,6 +95,9 @@ window.__ModuleLoader__.load({
         resetDefaults: 'Reset to defaults',
         saved: 'Saved.',
         saveFailed: 'Could not save. Your draft is still here; review it and try again.',
+        conflict: 'These settings also changed elsewhere: {fields}. Choose which values to keep before saving.',
+        keepDraft: 'Keep my edits',
+        useLatest: 'Use latest for conflicts',
         reasoningEffortInvalid: 'Choose a supported reasoning effort or Model default for each selected model.',
         invalidSettings: 'Fix the highlighted fields before saving.',
       },
@@ -167,6 +169,9 @@ window.__ModuleLoader__.load({
         resetDefaults: '恢复默认值',
         saved: '已保存。',
         saveFailed: '保存失败。草稿仍保留在此，请检查后重试。',
+        conflict: '以下设置也在其他位置被修改：{fields}。保存前请选择要保留的值。',
+        keepDraft: '保留我的修改',
+        useLatest: '冲突项使用最新值',
         reasoningEffortInvalid: '请为每个所选模型选择受支持的推理强度或“模型默认”。',
         invalidSettings: '请先修正高亮的字段再保存。',
       },
@@ -238,6 +243,9 @@ window.__ModuleLoader__.load({
         resetDefaults: '既定値に戻す',
         saved: '保存しました。',
         saveFailed: '保存に失敗しました。入力内容は保持されています。確認して再試行してください。',
+        conflict: 'ほかの画面でも変更された項目があります：{fields}。保存前にどちらの値を残すか選んでください。',
+        keepDraft: '自分の編集を残す',
+        useLatest: '競合した項目だけ最新の値に戻す',
         reasoningEffortInvalid: '選択した各モデルで、対応している推論の深さまたは「モデル既定」を選んでください。',
         invalidSettings: '保存する前に、赤字の項目を修正してください。',
       },
@@ -415,37 +423,13 @@ window.__ModuleLoader__.load({
 
     const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
-    function normalizeRoute(raw) {
+    function normalizeModel(raw) {
       const route = isObject(raw) ? raw : {}
       const provider = typeof route.provider === 'string' ? route.provider.trim() : ''
       const model = typeof route.model === 'string' ? route.model.trim() : ''
-      if (provider === '' || model === '') return null
+      if (!provider || !model) return { provider: '', model: '', reasoningEffort: '' }
       const reasoningEffort = typeof route.reasoningEffort === 'string' ? route.reasoningEffort.trim() : ''
       return { provider, model, reasoningEffort }
-    }
-
-    function normalizeModel(raw) {
-      const route = normalizeRoute(raw)
-      return route === null
-        ? { provider: '', model: '', reasoningEffort: '' }
-        : { provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort }
-    }
-
-    function defaultRolesValue() {
-      const roles = {}
-      for (const id of ROLE_IDS) roles[id] = { enabled: true, provider: '', model: '', reasoningEffort: '' }
-      return roles
-    }
-
-    function defaultSettingsValue() {
-      return {
-        enabled: true,
-        delegationMode: 'balanced',
-        maxParallel: 4,
-        orchestratorModel: { provider: '', model: '', reasoningEffort: '' },
-        roles: defaultRolesValue(),
-        customInstructions: '',
-      }
     }
 
     function normalizeValue(raw) {
@@ -454,84 +438,67 @@ window.__ModuleLoader__.load({
       const roles = {}
       for (const id of ROLE_IDS) {
         const rawRole = isObject(rawRoles[id]) ? rawRoles[id] : {}
-        const model = normalizeModel(rawRole)
-        roles[id] = {
-          enabled: rawRole.enabled !== false,
-          provider: model.provider,
-          model: model.model,
-          reasoningEffort: model.reasoningEffort,
-        }
+        roles[id] = { enabled: rawRole.enabled !== false, ...normalizeModel(rawRole) }
       }
       const maxParallel = Number(value.maxParallel)
-      const orchestratorModel = normalizeModel(value.orchestratorModel)
       return {
         enabled: value.enabled !== false,
         delegationMode: value.delegationMode === 'delegate' ? 'delegate' : 'balanced',
         maxParallel: Number.isInteger(maxParallel) && maxParallel >= 1 && maxParallel <= MAX_PARALLEL ? maxParallel : 4,
-        orchestratorModel: {
-          provider: orchestratorModel.provider,
-          model: orchestratorModel.model,
-          reasoningEffort: orchestratorModel.reasoningEffort,
-        },
+        orchestratorModel: normalizeModel(value.orchestratorModel),
         roles,
         customInstructions: typeof value.customInstructions === 'string' ? value.customInstructions : '',
       }
     }
 
     function toDraft(value) {
-      const normalized = normalizeValue(value)
-      const roles = {}
-      for (const id of ROLE_IDS) {
-        const role = normalized.roles[id]
-        roles[id] = {
-          enabled: role.enabled,
-          provider: role.provider,
-          model: role.model,
-          reasoningEffort: role.reasoningEffort,
-        }
-      }
-      return {
-        enabled: normalized.enabled,
-        delegationMode: normalized.delegationMode,
-        maxParallel: String(normalized.maxParallel),
-        orchestratorModel: {
-          provider: normalized.orchestratorModel.provider,
-          model: normalized.orchestratorModel.model,
-          reasoningEffort: normalized.orchestratorModel.reasoningEffort,
-        },
-        roles,
-        customInstructions: normalized.customInstructions,
-      }
+      return { ...value, maxParallel: String(value.maxParallel) }
     }
 
-    function fromDraft(draft) {
-      const roles = {}
-      for (const id of ROLE_IDS) {
-        const role = isObject(draft.roles[id]) ? draft.roles[id] : {}
-        const model = normalizeModel(role)
-        roles[id] = {
-          enabled: role.enabled !== false,
-          provider: model.provider,
-          model: model.model,
-          reasoningEffort: model.reasoningEffort,
-        }
+    const FIELD_PATHS = [
+      ['enabled'], ['delegationMode'], ['maxParallel'],
+      ['orchestratorModel', 'provider'], ['orchestratorModel', 'model'], ['orchestratorModel', 'reasoningEffort'],
+      ...ROLE_IDS.flatMap(id => [
+        ['roles', id, 'enabled'], ['roles', id, 'provider'],
+        ['roles', id, 'model'], ['roles', id, 'reasoningEffort'],
+      ]),
+      ['customInstructions'],
+    ]
+
+    const sameValue = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+
+    function getPath(object, path) {
+      let current = object
+      for (const key of path) {
+        if (!isObject(current)) return undefined
+        current = current[key]
       }
-      const orchestratorModel = normalizeModel(draft.orchestratorModel)
-      return {
-        enabled: draft.enabled === true,
-        delegationMode: draft.delegationMode === 'delegate' ? 'delegate' : 'balanced',
-        maxParallel: Number(draft.maxParallel),
-        orchestratorModel: {
-          provider: orchestratorModel.provider,
-          model: orchestratorModel.model,
-          reasoningEffort: orchestratorModel.reasoningEffort,
-        },
-        roles,
-        customInstructions: typeof draft.customInstructions === 'string' ? draft.customInstructions : '',
-      }
+      return current
     }
 
-    function validateDraft(draft) {
+    function setPath(object, path, value) {
+      const [head, ...rest] = path
+      const copy = { ...object, [head]: rest.length === 0 ? value : setPath(isObject(object[head]) ? object[head] : {}, rest, value) }
+      return copy
+    }
+
+    function mergeRemote(draft, base, remote) {
+      let next = draft
+      const conflicts = []
+      for (const path of FIELD_PATHS) {
+        const previous = getPath(base, path)
+        const local = getPath(draft, path)
+        const latest = getPath(remote, path)
+        if (sameValue(local, previous)) {
+          if (!sameValue(latest, previous)) next = setPath(next, path, latest)
+        } else if (!sameValue(latest, previous) && !sameValue(latest, local)) {
+          conflicts.push(path.join('.'))
+        }
+      }
+      return { draft: next, conflicts }
+    }
+
+    function validateDraft(draft, groups = []) {
       const raw = String(draft.maxParallel).trim()
       const value = Number(raw)
       if (!/^\d+$/.test(raw) || !Number.isInteger(value) || value < 1 || value > MAX_PARALLEL) {
@@ -542,6 +509,10 @@ window.__ModuleLoader__.load({
       }
       if (draft.enabled === true && !ROLE_IDS.some(id => draft.roles && draft.roles[id] && draft.roles[id].enabled)) {
         return 'noEnabledRoles'
+      }
+      if (draft.enabled && (modelEffortInvalid(draft.orchestratorModel, groups)
+        || ROLE_IDS.some(id => draft.roles[id].enabled && modelEffortInvalid(draft.roles[id], groups)))) {
+        return 'reasoningEffortInvalid'
       }
       return null
     }
@@ -640,8 +611,8 @@ window.__ModuleLoader__.load({
           try {
             const dispose = register()
             if (typeof dispose === 'function') disposers.push(dispose)
-          } catch (_error) {
-            // An unavailable event face must not block the settings page.
+          } catch (error) {
+            console.warn('oh-my-dsh: catalog subscription failed', error)
           }
         }
         const remote = ctx.remote
@@ -659,7 +630,7 @@ window.__ModuleLoader__.load({
         return () => {
           aliveRef.current = false
           for (const dispose of disposers) {
-            try { dispose() } catch (_error) { /* registration already disposed */ }
+            try { dispose() } catch (error) { console.warn('oh-my-dsh: catalog cleanup failed', error) }
           }
         }
       }, [ctx, refresh])
@@ -942,8 +913,12 @@ window.__ModuleLoader__.load({
       )
       const [draft, setDraft] = useState(null)
       const lastSnapshotRef = useRef(null)
+      const draftRef = useRef(null)
       const [notice, setNotice] = useState(null)
       const [saving, setSaving] = useState(false)
+      const [conflict, setConflict] = useState(false)
+      const [pendingConflicts, setPendingConflicts] = useState([])
+      draftRef.current = draft
 
       useEffect(() => {
         if (value === null) {
@@ -952,31 +927,41 @@ window.__ModuleLoader__.load({
         }
         const previous = lastSnapshotRef.current
         lastSnapshotRef.current = value
-        setDraft(current => {
-          if (current === null || previous === null) return toDraft(value)
-          const previousDraft = toDraft(previous)
-          const nextDraft = toDraft(value)
-          if (JSON.stringify(current) === JSON.stringify(previousDraft)) return nextDraft
-          if (nextDraft.enabled !== previousDraft.enabled) {
-            return { ...current, enabled: nextDraft.enabled }
-          }
-          return current
+        if (previous === null) {
+          setDraft(toDraft(value))
+          setPendingConflicts([])
+          return
+        }
+        const current = draftRef.current
+        if (current === null) {
+          setDraft(toDraft(value))
+          return
+        }
+        const merged = mergeRemote(current, toDraft(previous), toDraft(value))
+        setPendingConflicts(existing => {
+          const remote = toDraft(value)
+          const active = existing.filter(field => {
+            const path = field.split('.')
+            return !sameValue(getPath(merged.draft, path), getPath(remote, path))
+          })
+          return [...new Set([...active, ...merged.conflicts])]
         })
+        setDraft(merged.draft)
       }, [value])
 
-      const baseValidationKey = draft === null ? null : validateDraft(draft)
       const catalogObserved = catalog.phase === 'ready' || catalog.phase === 'refreshing' || catalog.groups.length > 0
-      const effortInvalid = draft !== null && catalogObserved && (
-        (draft.enabled && modelEffortInvalid(draft.orchestratorModel, catalog.groups))
-        || ROLE_IDS.some(id => draft.roles[id].enabled && modelEffortInvalid(draft.roles[id], catalog.groups))
-      )
-      const validationKey = baseValidationKey !== null
-        ? baseValidationKey
-        : effortInvalid ? 'reasoningEffortInvalid' : null
+      const validationKey = draft === null ? null : validateDraft(draft, catalogObserved ? catalog.groups : [])
       const noEnabledRoles = draft !== null && draft.enabled === true
         && !ROLE_IDS.some(id => draft.roles[id] && draft.roles[id].enabled)
       const dirty = draft !== null && value !== null
         && JSON.stringify(draft) !== JSON.stringify(toDraft(value))
+      const conflictFields = (() => {
+        if (draft === null || value === null) return []
+        return pendingConflicts.filter(field => {
+          const path = field.split('.')
+          return !sameValue(getPath(draft, path), getPath(value, path))
+        })
+      })()
       const writable = formSnap.writable === true
       const controlsDisabled = saving || !writable
       const catalogBusy = catalog.phase === 'loading' || catalog.phase === 'refreshing'
@@ -990,25 +975,50 @@ window.__ModuleLoader__.load({
         if (value === null) return
         setDraft(toDraft(value))
         setNotice(null)
+        setConflict(false)
+        setPendingConflicts([])
       }, [value])
 
       const resetDefaults = useCallback(() => {
         setNotice(null)
-        setDraft(toDraft(defaultSettingsValue()))
+        setConflict(false)
+        setPendingConflicts([])
+        setDraft(toDraft({
+          enabled: true,
+          delegationMode: 'balanced',
+          maxParallel: 4,
+          orchestratorModel: { provider: '', model: '', reasoningEffort: '' },
+          roles: ROLE_IDS.reduce((all, id) => ({ ...all, [id]: { enabled: true, provider: '', model: '', reasoningEffort: '' } }), {}),
+          customInstructions: '',
+        }))
       }, [])
 
       const submit = async (event) => {
         event.preventDefault()
         if (draft === null || value === null || saving || !writable) return
+        if (conflictFields.length > 0) {
+          setConflict(true)
+          return
+        }
         if (validationKey !== null) {
           setNotice({ kind: 'error', key: validationKey, detail: '' })
           return
         }
-        const next = fromDraft(draft)
         const ops = []
-        for (const field of TOP_FIELDS) {
-          if (JSON.stringify(next[field]) !== JSON.stringify(value[field])) {
-            ops.push({ op: 'set', path: [field], value: next[field] })
+        for (const field of ['enabled', 'delegationMode', 'maxParallel', 'orchestratorModel', 'customInstructions']) {
+          const next = field === 'maxParallel' ? Number(draft.maxParallel) : draft[field]
+          const actualValue = field === 'maxParallel' ? String(value[field]) : value[field]
+          const nextComparable = field === 'maxParallel' ? String(next) : next
+          if (JSON.stringify(nextComparable) !== JSON.stringify(actualValue)) {
+            ops.push({ op: 'set', path: [field], value: next })
+          }
+        }
+        for (const id of ROLE_IDS) {
+          const nextRole = draft.roles[id]
+          for (const key of ['enabled', 'provider', 'model', 'reasoningEffort']) {
+            if (nextRole[key] !== value.roles[id][key]) {
+              ops.push({ op: 'set', path: ['roles', id, key], value: nextRole[key] })
+            }
           }
         }
         if (ops.length === 0) return
@@ -1016,8 +1026,14 @@ window.__ModuleLoader__.load({
         setNotice(null)
         try {
           const accepted = await form.mutate(ops)
-          if (accepted) setNotice({ kind: 'success', key: 'saved', detail: '' })
-          else setNotice({ kind: 'error', key: 'saveFailed', detail: '' })
+          if (accepted) {
+            setNotice({ kind: 'success', key: 'saved', detail: '' })
+            setConflict(false)
+            setPendingConflicts([])
+          } else {
+            setConflict(true)
+            setNotice({ kind: 'error', key: 'saveFailed', detail: '' })
+          }
         } catch (error) {
           setNotice({ kind: 'error', key: 'saveFailed', detail: messageOf(error) })
         } finally {
@@ -1031,6 +1047,19 @@ window.__ModuleLoader__.load({
         h('p', { key: 'intro', className: 'omd-intro' }, t('pageIntro')),
       ])
       const style = h('style', { key: 'style' }, CSS)
+      const resolveConflicts = () => {
+        const latest = toDraft(value)
+        let next = draft
+        for (const field of conflictFields) {
+          const path = field.split('.')
+          next = setPath(next, path, getPath(latest, path))
+        }
+        setDraft(next)
+        setPendingConflicts(existing => existing.filter(field => !conflictFields.includes(field)))
+        setConflict(false)
+        setNotice(null)
+        // Resolve only fields that changed on both sides.
+      }
 
       if (formSnap.status === 'unavailable') {
         return h('section', { className: 'omd-page', 'aria-labelledby': titleId }, [
@@ -1046,6 +1075,34 @@ window.__ModuleLoader__.load({
       }
 
       const messages = []
+      if (conflict && conflictFields.length > 0) {
+        // Resolve only fields changed on both sides.
+        messages.push(h('div', {
+          key: 'conflict',
+          className: 'omd-notice omd-notice-error omd-notice-row',
+          role: 'alert',
+        }, [
+          h('p', { key: 'message' }, t('conflict', { fields: conflictFields.join(', ') })),
+          h('div', { key: 'actions', className: 'omd-actions' }, [
+            h('button', {
+              key: 'save-again',
+              type: 'button',
+              className: 'omd-link',
+              onClick: () => {
+                setPendingConflicts(existing => existing.filter(field => !conflictFields.includes(field)))
+                setConflict(false)
+                setNotice({ kind: 'info', key: 'keepDraft', detail: '' })
+              },
+            }, t('keepDraft')),
+            h('button', {
+              key: 'use-latest',
+              type: 'button',
+              className: 'omd-link',
+              onClick: resolveConflicts,
+            }, t('useLatest')),
+          ]),
+        ]))
+      }
       if (!writable) {
         messages.push(h('p', { key: 'readonly', className: 'omd-notice', role: 'status' }, t('readOnly')))
       }

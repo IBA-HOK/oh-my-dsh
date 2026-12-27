@@ -52,7 +52,7 @@ GUI の **Add plugin** にチェックアウトの絶対パスを渡す場合も
 4. 開発者向けのテストは次のコマンドで実行できます。
 
 ```sh
-node --test test/plugin.test.mjs
+pnpm test
 ```
 
 ### 更新・アンインストール

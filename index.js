@@ -61,14 +61,27 @@ const ORCHESTRATOR_FLOW =
   + 'When only waiting for their results remains, end your turn instead of polling; completion notices arrive in a later turn. '
   + 'Collect every result required for the final answer before finishing.'
 
-const MODE_GUIDANCE = {
-  balanced:
-    'Delegation style: balanced. Handle small or tightly coupled work directly. '
-    + 'Delegate substantial independent research, design, implementation, or review when it saves context or improves quality.',
-  delegate:
-    'Delegation style: delegation-first. Prefer delegating substantial work: use the architect to plan, '
-    + 'the implementer to execute, and the reviewer to verify while you coordinate, integrate, and verify the outcome. '
-    + 'Handle trivial or inseparable work directly.',
+const BALANCED_GUIDANCE =
+  'Delegation style: balanced. Handle small or tightly coupled work directly. '
+  + 'Delegate substantial independent research, design, implementation, or review when it saves context or improves quality.'
+
+const DELEGATE_ROLE_ACTIONS = {
+  architect: 'the architect to plan',
+  implementer: 'the implementer to execute',
+  reviewer: 'the reviewer to verify',
+  researcher: 'the researcher to investigate',
+}
+
+function delegationGuidance(mode, activeRoles) {
+  if (mode !== 'delegate') return BALANCED_GUIDANCE
+  const actions = activeRoles.map(role => DELEGATE_ROLE_ACTIONS[role.id]).filter(Boolean)
+  if (actions.length === 0) return BALANCED_GUIDANCE
+  const listed = actions.length === 1
+    ? actions[0]
+    : `${actions.slice(0, -1).join(', ')}, and ${actions[actions.length - 1]}`
+  return 'Delegation style: delegation-first. Prefer delegating substantial work: '
+    + `use ${listed} while you coordinate, integrate, and verify the outcome. `
+    + 'Handle trivial or inseparable work directly.'
 }
 
 const ROLE_DEFAULT = { enabled: true, provider: '', model: '', reasoningEffort: '' }
@@ -137,6 +150,31 @@ function routeLabel(route) {
   return route === null ? 'inherit' : `${route.provider}/${route.model}`
 }
 
+function sameRouteSelection(left, right) {
+  return left.provider === right.provider
+    && left.model === right.model
+    && (left.reasoningEffort ?? '') === (right.reasoningEffort ?? '')
+}
+
+/**
+ * Whether a root agent already names a model that predates the orchestrator
+ * setting: inherited fork/import history or a recorded selection. An ordinary
+ * agent-options fallback is not a specified choice, so fresh chats still take
+ * the configured model. A recorded selection equal to that fallback is
+ * indistinguishable through the public model API.
+ */
+function hasSpecifiedModel(agent) {
+  if (agent?.session?.header?.isSeeded === true) return true
+  if (typeof agent?.session?.requestHeader === 'function' && agent.session.requestHeader() !== undefined) return true
+  const current = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
+  if (current === undefined) return false
+  const currentRoute = normalizeRoute(current)
+  if (currentRoute === null) return false
+  const fallbackRoute = normalizeRoute(agent?.options)
+  if (fallbackRoute === null) return true
+  return !sameRouteSelection(currentRoute, fallbackRoute)
+}
+
 function isOrchestratorRoot(agent) {
   const header = agent?.session?.header
   if (header === undefined) return false
@@ -189,11 +227,50 @@ export function apply(ctx, config) {
       ORCHESTRATOR_FLOW,
       `Concurrency budget: at most ${readMaxParallel()} role task(s) started through \`${TOOL_NAME}\` may be unsettled at once. `
         + 'When the budget is full, wait for a completion notice or continue useful work yourself.',
-      MODE_GUIDANCE[readMode()],
+      delegationGuidance(readMode(), active),
     ]
     const custom = readInstructions()
     if (custom !== '') paragraphs.push(`Additional orchestrator instructions from the user:\n${custom}`)
     return paragraphs.join('\n\n')
+  }
+
+  const resolveModelRoute = async (route, signal) => {
+    const llm = ctx.get('llm')
+    if (llm === undefined) throw new Error('the llm service is unavailable')
+    return llm.resolveModelInfo(route.provider, route.model, signal)
+  }
+
+  const supportsConfiguredEffort = (route, info) => {
+    if (route.reasoningEffort === undefined) return true
+    const efforts = Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts : []
+    return efforts.some(effort => effort?.id === route.reasoningEffort)
+  }
+
+  // Apply the configured main-chat model only after its route validates.
+  // Creation awaits this listener, so validation failures are logged and the
+  // chat keeps its existing model instead of rejecting creation.
+  const applyOrchestratorModel = async (agent, route, signal) => {
+    try {
+      if (hasSpecifiedModel(agent)) return
+      const info = await resolveModelRoute(route, signal)
+      signal?.throwIfAborted()
+      if (!supportsConfiguredEffort(route, info)) {
+        throw new Error(`reasoning effort "${route.reasoningEffort}" is not offered by ${route.provider}/${route.model}`)
+      }
+      if (signal?.aborted || hasSpecifiedModel(agent) || ctx.agents.get(agent.id) !== agent) return
+      agent.model.select({
+        provider: route.provider,
+        model: route.model,
+        ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+      })
+    } catch (error) {
+      if (signal?.aborted) return
+      ctx.logger.warn(
+        `oh-my-dsh: could not apply the configured main-chat model (${route.provider}/${route.model}): ${messageOf(error)}. `
+        + 'The new chat keeps its current model. Update Settings → Agent orchestration.',
+        error,
+      )
+    }
   }
 
   // Track the role tasks this plugin started until their activations settle.
@@ -326,28 +403,22 @@ export function apply(ctx, config) {
       try {
         const route = state.route
         if (route !== null) {
-          const llm = ctx.get('llm')
-          if (llm !== undefined) {
-            let info
-            try {
-              info = await llm.resolveModelInfo(route.provider, route.model, exec.signal)
-            } catch (error) {
-              if (exec.signal.aborted) throw error
-              throw new Error(
-                `The configured model for role "${input.role}" (${route.provider}/${route.model}) is unavailable: ${messageOf(error)}. `
-                + 'Update Settings → Agent orchestration.',
-              )
-            }
-            exec.signal.throwIfAborted()
-            if (route.reasoningEffort !== undefined) {
-              const efforts = Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts : []
-              if (!efforts.some(effort => effort?.id === route.reasoningEffort)) {
-                throw new Error(
-                  `The configured reasoning effort "${route.reasoningEffort}" is not offered by ${route.provider}/${route.model}. `
-                  + 'Update Settings → Agent orchestration.',
-                )
-              }
-            }
+          let info
+          try {
+            info = await resolveModelRoute(route, exec.signal)
+          } catch (error) {
+            if (exec.signal.aborted) throw error
+            throw new Error(
+              `The configured model for role "${input.role}" (${route.provider}/${route.model}) is unavailable: ${messageOf(error)}. `
+              + 'Update Settings → Agent orchestration.',
+            )
+          }
+          exec.signal.throwIfAborted()
+          if (!supportsConfiguredEffort(route, info)) {
+            throw new Error(
+              `The configured reasoning effort "${route.reasoningEffort}" is not offered by ${route.provider}/${route.model}. `
+              + 'Update Settings → Agent orchestration.',
+            )
           }
         }
 
@@ -388,11 +459,18 @@ export function apply(ctx, config) {
   // Keep the model-facing tool aligned with the live enabled-role set.
   ctx.effect(() => {
     let disposeTool
-    const sync = () => {
-      if (disposeTool !== undefined) {
-        disposeTool()
-        disposeTool = undefined
+    const disposeRegisteredTool = () => {
+      if (disposeTool === undefined) return
+      const dispose = disposeTool
+      disposeTool = undefined
+      try {
+        dispose()
+      } catch (error) {
+        ctx.logger.warn('oh-my-dsh: failed to unregister delegate_role', error)
       }
+    }
+    const sync = () => {
+      disposeRegisteredTool()
       if (!readEnabled()) return
       const active = readRoleStates().filter(role => role.enabled).map(role => role.id)
       if (active.length === 0) return
@@ -408,12 +486,13 @@ export function apply(ctx, config) {
     }
     return () => {
       for (const dispose of disposers) {
-        try { dispose() } catch (_error) { /* cleanup already disposed */ }
+        try {
+          dispose()
+        } catch (error) {
+          ctx.logger.warn('oh-my-dsh: failed to stop watching orchestration settings', error)
+        }
       }
-      if (disposeTool !== undefined) {
-        disposeTool()
-        disposeTool = undefined
-      }
+      disposeRegisteredTool()
     }
   }, 'oh-my-dsh: delegate_role registration')
 
@@ -432,34 +511,41 @@ export function apply(ctx, config) {
           text: buildPromptText,
         })
         return () => {
-          if (typeof disposeSection === 'function') disposeSection()
-          disposeSection = undefined
           installed.delete(agent)
+          const dispose = disposeSection
+          disposeSection = undefined
+          if (typeof dispose !== 'function') return
+          try {
+            dispose()
+          } catch (error) {
+            ctx.logger.warn('oh-my-dsh: failed to remove the orchestrator prompt from an agent', error)
+          }
         }
       }, 'oh-my-dsh: orchestrator prompt')
       installed.set(agent, () => {
-        try { release() } catch (_error) { /* agent scope already disposed */ }
+        installed.delete(agent)
+        try {
+          release()
+        } catch (error) {
+          ctx.logger.warn('oh-my-dsh: failed to remove the orchestrator prompt from an agent', error)
+        }
       })
     }
     for (const agent of ctx.agents.list()) install(agent)
-    const offCreated = ctx.on('agent/created', ({ agent, source }) => {
+    const offCreated = ctx.on('agent/created', async ({ agent, source, signal }) => {
       if (!isOrchestratorRoot(agent)) return
       install(agent)
       if (source !== 'startup' || !readEnabled()) return
       const route = readOrchestratorRoute()
       if (route === null) return
-      try {
-        agent.model.select({
-          provider: route.provider,
-          model: route.model,
-          ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
-        })
-      } catch (error) {
-        ctx.logger.warn('oh-my-dsh: could not apply the configured main-chat model to a new chat', error)
-      }
+      await applyOrchestratorModel(agent, route, signal)
     })
     return () => {
-      offCreated()
+      try {
+        offCreated()
+      } catch (error) {
+        ctx.logger.warn('oh-my-dsh: failed to stop watching new main chats', error)
+      }
       for (const release of [...installed.values()]) release()
       installed.clear()
     }

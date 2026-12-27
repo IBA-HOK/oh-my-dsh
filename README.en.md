@@ -52,7 +52,7 @@ If you pass the absolute path of the checkout to the GUI's **Add plugin** dialog
 4. For development checks, run:
 
 ```sh
-node --test test/plugin.test.mjs
+pnpm test
 ```
 
 ### Update and uninstall

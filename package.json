@@ -26,6 +26,13 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "3.20.2-alpha.3"
   },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "react": "19.3.1",
+    "react-test-renderer": "19.3.1"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
