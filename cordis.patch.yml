@@ -1,0 +1,5 @@
+# Insert the orchestration host row. Its Config is filtered to volatile fields
+# by Settings, so the browser page can read and update it in place.
+- insert:
+    - id: oh-my-dsh
+      name: '@local/oh-my-dsh'

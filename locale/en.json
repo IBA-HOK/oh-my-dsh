@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent orchestration",
+    "description": "Turns the main chat into an orchestrator that plans work and delegates to specialist roles (architect, implementer, reviewer, researcher) with per-role models and reasoning effort. Open Settings → Agent orchestration to enable it, pick models from the live provider catalog, set the concurrency cap, and choose an optional model for new main chats. Settings save to the profile and apply without a restart. With orchestration disabled, no orchestrator prompt or delegate_role tool is exposed; role subagents use the configured DSH provider credentials."
+  }
+}
