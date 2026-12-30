@@ -3,6 +3,7 @@
  * `delegate_role` for configured specialist roles. Every setting is a volatile
  * Config field so the browser settings page can update it in place.
  */
+import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 
 export const name = 'oh-my-dsh'
@@ -15,6 +16,8 @@ const PROMPT_SECTION = 'oh-my-dsh:orchestrator'
 const PROMPT_RETIREMENT = 'The Oh My DSH orchestrator instructions are no longer active.'
 const PROMPT_ORDER = 2750
 const MAX_PARALLEL = 32
+const BATCH_FLUSH_DELAY_MS = 250
+const MAX_RESULT_TEXT = 60_000
 const AGENT_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/
 const ROLE_TASK_FOOTER =
   'Work only within the assigned scope. Use targeted searches with timeouts instead of unbounded full-disk scans '
@@ -68,14 +71,15 @@ const ORCHESTRATOR_FLOW_BASE =
   + 'Start independent delegations together in one assistant response. '
   + 'Do not redo or edit files in a scope already delegated to a running role task: either work only on clearly disjoint files or tasks, or pause and wait for the results.'
 
-const FLOW_WAIT_HELD =
-  'Never give your final answer, declare completion, or reply with only "still waiting" while role tasks you still need are running. '
-  + 'When you have no disjoint work left, let the turn pause for them: the turn-end hold keeps this turn open without LLM polling until completion notices arrive in the same turn, '
-  + 'so you integrate and verify every required result before finishing. Sending a new user message or cancelling the turn releases the hold immediately.'
+const FLOW_BATCH_RESULTS =
+  'When you have delegated role tasks and no clearly disjoint work remains, give the user a brief progress update and end your turn: '
+  + 'do not poll with `wait_agent` and do not give your final integrated answer yet. '
+  + 'Once all outstanding role tasks finish, the runtime inserts one combined subagent-results prompt into the chat and wakes you with it. '
+  + 'When that prompt arrives, verify every result (check failures), and then continue the remaining work or report your integrated final answer to the user.'
 
-const FLOW_WAIT_UNHELD =
-  'Do not give your final answer without results you still need. If only waiting for results remains, use `wait_agent` when available; '
-  + 'if you end the turn without a final answer, completion notices will start a follow-up turn where you integrate the results.'
+const FLOW_PARENT_NOTICES =
+  'Do not give your final answer without results you still need. If only waiting for results remains, give a brief status and end your turn; '
+  + 'each subagent completion notice arrives on its own and you integrate results as they come in.'
 
 const BALANCED_GUIDANCE =
   'Delegation style: balanced. Handle small or tightly coupled work directly. '
@@ -127,7 +131,7 @@ export const Config = z.object({
   enabled: z.boolean().default(true).volatile(),
   delegationMode: z.union(['balanced', 'delegate']).default('balanced').volatile(),
   maxParallel: z.number().step(1).min(1).max(MAX_PARALLEL).default(4).volatile(),
-  waitForSubagents: z.boolean().default(true).volatile(),
+  aggregateSubagentResults: z.boolean().default(true).volatile(),
   orchestratorModel: z.object({
     provider: z.string().default(''),
     model: z.string().default(''),
@@ -168,6 +172,34 @@ function isDuplicateNameError(error) {
 
 function isCapacityError(error) {
   return error?.code === 'ACTIVATION_LIMIT_REACHED' || /subagent limit reached|active child limit/i.test(messageOf(error))
+}
+
+function resultTextOf(result) {
+  const blocks = Array.isArray(result?.output) ? result.output : []
+  const text = blocks
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n\n')
+    .trim()
+  return text || '(No closing text output.)'
+}
+
+function renderBatchPrompt(items) {
+  const sections = items.map((item, index) => {
+    const detail = item.error !== undefined
+      ? ` — delivery error: ${item.error}`
+      : item.diagnostic ? ` — ${item.diagnostic}` : ''
+    const raw = item.error !== undefined ? item.error : item.text
+    const body = raw.length > MAX_RESULT_TEXT
+      ? `${raw.slice(0, MAX_RESULT_TEXT)}\n\n[... output truncated ...]`
+      : raw
+    return `## ${index + 1}. ${item.role} subagent "${item.name}" (${item.stopReason}${detail})\n\n${body}`
+  })
+  return [
+    `[Subagent batch result: all ${items.length} delegated role task(s) from this run have finished. Oh My DSH inserted this prompt automatically after collecting their results.]`,
+    sections.join('\n\n'),
+    'Verify and integrate these results against the workspace and the original user request. Handle any non-completed runs if still needed, then continue the remaining work or report back to the user with a consolidated answer.',
+  ].join('\n\n')
 }
 
 function normalizeRoute(raw) {
@@ -230,7 +262,7 @@ export function apply(ctx, config) {
   }
   const readEnabled = () => read('enabled') !== false
   const readMode = () => read('delegationMode') === 'delegate' ? 'delegate' : 'balanced'
-  const readWaitForSubagents = () => read('waitForSubagents') !== false
+  const readAggregateSubagentResults = () => read('aggregateSubagentResults') !== false
   const readMaxParallel = () => {
     const value = Number(read('maxParallel'))
     return Number.isInteger(value) && value >= 1 && value <= MAX_PARALLEL ? value : 4
@@ -256,10 +288,6 @@ export function apply(ctx, config) {
   // the map on activation settlement or root disposal so stale bookkeeping
   // cannot permanently exhaust maxParallel in a long session.
   const tasksByRoot = new Map()
-  // When a human user message interrupts the turn-end hold, let the main chat
-  // finish answering the user (in this or the next turn for queued input)
-  // without immediately holding it again for unrelated background children.
-  const bypassThroughTurns = new WeakMap()
 
   const activeTasksOf = (agent) => {
     const tasks = tasksByRoot.get(agent)
@@ -274,78 +302,104 @@ export function apply(ctx, config) {
       tasks.delete(record)
       if (tasks.size === 0) tasksByRoot.delete(agent)
     }
-    record.resolveDone()
   }
 
   const reserveTask = (agent, role, childName) => {
     const tasks = tasksByRoot.get(agent) ?? new Set()
     tasksByRoot.set(agent, tasks)
-    let resolveDone
-    const done = new Promise(resolve => { resolveDone = resolve })
     const record = {
       role,
       name: childName ?? 'starting',
       childId: undefined,
       settled: false,
-      done,
-      resolveDone,
     }
     tasks.add(record)
     return record
   }
 
-  const waitForHoldWake = (agent, turn, signal, pending) => new Promise((resolve) => {
-    let done = false
-    const cleanups = []
-    const finish = () => {
-      if (done) return
-      done = true
-      for (const cleanup of cleanups.splice(0)) {
-        try {
-          cleanup()
-        } catch (error) {
-          ctx.logger.warn('oh-my-dsh: failed to clean up turn-hold listener', error)
-        }
-      }
-      resolve()
-    }
-    for (const record of pending) record.done.then(finish, finish)
-    cleanups.push(ctx.on('agent/inbox/inserted', (payload) => {
-      if (payload?.agent !== agent) return
-      if (payload.message?.source?.kind === 'user') bypassThroughTurns.set(agent, turn + 1)
-      finish()
-    }))
-    cleanups.push(ctx.on('agent/disposed', ({ agent: disposed }) => {
-      if (disposed === agent) finish()
-    }))
-    for (const key of ['enabled', 'waitForSubagents']) {
-      const ref = config?.[key]
-      if (ref !== null && typeof ref === 'object' && typeof ref.subscribe === 'function') {
-        cleanups.push(ref.subscribe(finish))
-      }
-    }
-    if (signal !== undefined) {
-      signal.addEventListener('abort', finish, { once: true })
-      cleanups.push(() => signal.removeEventListener('abort', finish))
-    }
-    // Subscribe before the final state check so nothing arriving between the
-    // caller's check and listener registration can be missed.
-    if (signal?.aborted || (agent.inbox !== undefined
-      && (agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0))) {
-      finish()
-    }
-  })
+  // OMO-style batch delivery: caller-delivered results collect per root until
+  // every outstanding role task has settled and the main chat's own turn is
+  // idle. Only then do we insert one consolidated prompt via followup().
+  const batches = new Set()
 
-  const holdTurnForTasks = async (agent, turn, signal) => {
-    if (!readEnabled() || !readWaitForSubagents()) return
-    while (readEnabled() && readWaitForSubagents()) {
-      if (signal?.aborted || (bypassThroughTurns.get(agent) ?? -1) >= turn || ctx.agents.get(agent.id) !== agent) return
-      if (agent.inbox !== undefined
-        && (agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0)) return
-      const pending = activeTasksOf(agent)
-      if (pending.length === 0) return
-      await waitForHoldWake(agent, turn, signal, pending)
+  const clearBatchTimer = (batch) => {
+    if (batch.timer !== undefined) {
+      clearTimeout(batch.timer)
+      batch.timer = undefined
     }
+  }
+
+  const dropBatch = (batch) => {
+    batch.active = false
+    clearBatchTimer(batch)
+    batch.pending.clear()
+    batch.ready.length = 0
+    batches.delete(batch)
+  }
+
+  const getBatch = (agent) => {
+    for (const batch of batches) {
+      if (batch.root === agent && !batch.sealed) return batch
+    }
+    const batch = { root: agent, pending: new Set(), ready: [], timer: undefined, sealed: false, active: true }
+    batches.add(batch)
+    return batch
+  }
+
+  const flushBatchResults = (batch) => {
+    const agent = batch.root
+    if (!batch.active) return
+    if (batch.pending.size > 0 || batch.ready.length === 0) return
+    if (ctx.agents.get(agent.id) !== agent) {
+      dropBatch(batch)
+      return
+    }
+    if (agent.status !== 'idle') return
+    const items = batch.ready.splice(0)
+    try {
+      agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: renderBatchPrompt(items) }],
+        source: { kind: 'user' },
+      })
+    } catch (error) {
+      ctx.logger.warn('oh-my-dsh: failed to inject aggregated subagent results prompt', error)
+    }
+    dropBatch(batch)
+  }
+
+  function scheduleBatchFlush(batch, delay = BATCH_FLUSH_DELAY_MS) {
+    if (!batch.active) return
+    if (batch.pending.size > 0 || batch.ready.length === 0 || batch.timer !== undefined) return
+    const agent = batch.root
+    if (ctx.agents.get(agent.id) !== agent || agent.status !== 'idle') return
+    batch.timer = setTimeout(() => {
+      batch.timer = undefined
+      try {
+        flushBatchResults(batch)
+      } catch (error) {
+        ctx.logger.warn('oh-my-dsh: failed to deliver aggregated subagent results', error)
+      }
+    }, delay)
+    if (typeof batch.timer.unref === 'function') batch.timer.unref()
+  }
+
+  const collectBatchTaskResult = (agent, record, batch, result, error) => {
+    batch.pending.delete(record)
+    if (!batch.active) return
+    batch.ready.push({
+      name: record.name,
+      role: record.role,
+      stopReason: error === undefined
+        ? (typeof result?.stopReason === 'string' ? result.stopReason : 'completed')
+        : 'error',
+      ...result?.diagnostic === undefined ? {} : { diagnostic: result.diagnostic },
+      text: error === undefined ? resultTextOf(result) : '',
+      ...error === undefined ? {} : { error },
+    })
+    if (batch.root.status === 'idle') batch.sealed = true
+    scheduleBatchFlush(batch)
   }
 
   const describeTreeCapacity = (agent) => {
@@ -376,7 +430,7 @@ export function apply(ctx, config) {
     const paragraphs = [
       ORCHESTRATOR_INTRO,
       `Available specialist roles for \`${TOOL_NAME}\`:\n${roleLines}`,
-      `${ORCHESTRATOR_FLOW_BASE}\n\n${readWaitForSubagents() ? FLOW_WAIT_HELD : FLOW_WAIT_UNHELD}`,
+      `${ORCHESTRATOR_FLOW_BASE}\n\n${readAggregateSubagentResults() ? FLOW_BATCH_RESULTS : FLOW_PARENT_NOTICES}`,
       `Concurrency budget: at most ${readMaxParallel()} role task(s) started through \`${TOOL_NAME}\` may be unsettled at once. `
         + taskState + ' If the budget is full, steer or check existing tasks with the subagent control tools when available '
         + 'instead of repeating identical delegation calls.',
@@ -459,9 +513,9 @@ export function apply(ctx, config) {
     name: TOOL_NAME,
     description:
       `Delegate a self-contained task to one configured specialist role (${activeRoles.join(', ')}) and start it as a background subagent. `
-      + (readWaitForSubagents()
-        ? 'Returns the child agent\'s name immediately; the orchestrator holds its turn at turn end if needed and integrates results before the final answer. '
-        : 'Returns the child agent\'s name immediately; the final result arrives in a later completion notice and should be integrated before the final answer. ')
+      + (readAggregateSubagentResults()
+        ? 'Returns the child agent\'s name immediately; results are collected and inserted together as one prompt once all running role tasks finish. '
+        : 'Returns the child agent\'s name immediately; each result arrives in a separate completion notice as its subagent finishes. ')
       + 'The child starts with an empty conversation and does not see this chat. '
       + 'Use for substantial independent work that fits an enabled role; only enabled roles are accepted.',
     parameters: {
@@ -519,6 +573,7 @@ export function apply(ctx, config) {
       const input = validateToolArgs(args, activeRoles)
       const state = states.find(candidate => candidate.id === input.role)
       if (state === undefined) throw new Error(`Role "${input.role}" is not configured.`)
+      const aggregate = readAggregateSubagentResults()
 
       const limit = readMaxParallel()
       const liveTasks = activeTasksOf(agent)
@@ -585,7 +640,7 @@ export function apply(ctx, config) {
               prompt: [{ type: 'text', text: promptText }],
               parent: agent,
               signal: exec.signal,
-              delivery: 'parent',
+              delivery: aggregate ? 'caller' : 'parent',
               maxDepth: 1,
               ...(candidate === undefined ? {} : { name: candidate }),
               ...(route === null ? {} : {
@@ -613,7 +668,22 @@ export function apply(ctx, config) {
         }
         record.name = activation.name
         record.childId = activation.childId
-        Promise.resolve(activation.result).then(release, release)
+        if (aggregate) {
+          const batch = getBatch(agent)
+          batch.pending.add(record)
+          Promise.resolve(activation.result).then(
+            result => {
+              release()
+              collectBatchTaskResult(agent, record, batch, result, undefined)
+            },
+            error => {
+              release()
+              collectBatchTaskResult(agent, record, batch, undefined, messageOf(error))
+            },
+          )
+        } else {
+          Promise.resolve(activation.result).then(release, release)
+        }
         return {
           name: activation.name,
           role: input.role,
@@ -649,7 +719,7 @@ export function apply(ctx, config) {
     }
     sync()
     const disposers = []
-    for (const key of ['enabled', 'roles', 'waitForSubagents']) {
+    for (const key of ['enabled', 'roles', 'aggregateSubagentResults']) {
       const ref = config?.[key]
       if (ref !== null && typeof ref === 'object' && typeof ref.subscribe === 'function') {
         disposers.push(ref.subscribe(sync))
@@ -668,9 +738,9 @@ export function apply(ctx, config) {
   }, 'oh-my-dsh: delegate_role registration')
 
   // Root chats receive the orchestrator instructions; new root chats may also
-  // receive the configured orchestrator model. Child agents never do. While
-  // orchestration is enabled with waitForSubagents, a root turn also holds at
-  // its turn-stopping boundary until delegated role tasks settle.
+  // receive the configured orchestrator model. Child agents never do. Once
+  // delegated role tasks have all settled and the root becomes idle, their
+  // combined results are injected as one prompt to resume the main chat.
   ctx.effect(() => {
     const installed = new Map()
     const install = (agent) => {
@@ -710,12 +780,19 @@ export function apply(ctx, config) {
       }
     }
     for (const agent of ctx.agents.list()) install(agent)
-    const offTurnStopping = ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
-      if (!installed.has(agent)) return
-      return holdTurnForTasks(agent, turn, signal)
+    const offStatus = ctx.on('agent/status', ({ agent, status }) => {
+      if (status !== 'idle') return
+      for (const batch of batches) {
+        if (batch.root !== agent) continue
+        if (batch.pending.size === 0) batch.sealed = true
+        scheduleBatchFlush(batch)
+      }
     })
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
       for (const record of [...(tasksByRoot.get(agent) ?? [])]) settleTask(agent, record)
+      for (const batch of [...batches]) {
+        if (batch.root === agent) dropBatch(batch)
+      }
     })
     const offCreated = ctx.on('agent/created', async ({ agent, source, signal }) => {
       if (!isOrchestratorRoot(agent)) return
@@ -726,7 +803,7 @@ export function apply(ctx, config) {
       await applyOrchestratorModel(agent, route, signal)
     })
     return () => {
-      for (const off of [offTurnStopping, offDisposed]) {
+      for (const off of [offStatus, offDisposed]) {
         try {
           off()
         } catch (error) {
@@ -740,6 +817,7 @@ export function apply(ctx, config) {
       }
       for (const release of [...installed.values()]) release()
       installed.clear()
+      for (const batch of [...batches]) dropBatch(batch)
       for (const [agent, records] of [...tasksByRoot]) {
         for (const record of [...records]) settleTask(agent, record)
       }

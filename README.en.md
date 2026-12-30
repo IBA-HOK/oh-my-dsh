@@ -72,7 +72,7 @@ dsh plugin --profile web remove @local/oh-my-dsh
   - Adds orchestration guidance only to root chats (ordinary main chats) when at least one role is enabled.
   - `delegate_role` delegates a self-contained task to a specialist role: architect, implementer, reviewer, or researcher.
   - The main chat delegates independent work with `delegate_role`, does not redo or edit files already in a running subagent's scope, does not give a final answer while required role tasks are still running, and keeps delegating new independent subtasks in long sessions instead of stopping once its context grows.
-  - When the main chat tries to end a turn while `delegate_role` tasks are unsettled, a host-side `agent/turn-stopping` barrier holds the turn without polling the LLM until the tasks settle and their completion notices are delivered into the turn's inbox. The model integrates the results in the same turn instead of ending early and waking up later in unrequested turns. If the user sends a new message or stops/cancels the turn, or the agent is disposed, the barrier releases immediately so the main chat stays responsive.
+  - With aggregation on (the default), the main chat delegates with `delegate_role` and may finish its own output normally. It may give a brief progress note, must not give a final integrated answer before results arrive, and avoids editing files in scopes delegated to running subagents. Subagents start with `delivery: 'caller'`, so DSH does not wake the main chat with individual completion notices. The plugin collects each root chat's outstanding role task results; once all have settled and the main chat is idle (its own output has ended), it inserts ONE combined results prompt into the chat screen and resumes the main chat in a new turn to verify and integrate the results. If the main chat is busy with user input when the tasks complete, delivery waits until it becomes idle. Queued human messages and cancel requests are never blocked. Turning `aggregateSubagentResults` off reverts to the standard `delivery: 'parent'` flow, where each child completion notice wakes the main chat individually.
   - Active role tasks are summarized dynamically in the prompt, so updated instructions appear near the tail of long sessions and after compaction.
   - Child agents cannot call `delegate_role`; they follow their role instructions and perform only the assigned work.
 - **Per-role models and reasoning effort**
@@ -83,7 +83,7 @@ dsh plugin --profile web remove @local/oh-my-dsh
   - Apply the model selected on the settings page to newly started main chats. Existing or resumed chats are not changed.
 - **GUI settings page**
   - Adds a settings page at **Settings → Agent orchestration** (also reachable from the Plugins page).
-  - Edit and save enablement, delegation style, concurrent task limit, wait for subagent completion, main-chat model, per-role models/effort, and additional instructions.
+  - Edit and save enablement, delegation style, concurrent task limit, subagent result aggregation, main-chat model, per-role models/effort, and additional instructions.
   - Model choices come from DSH's provider catalog. Settings are saved in the profile and take effect without restarting DSH.
 - **Composer tool-row on/off switch**
   - Shows an **Orchestrator** chip in the message composer tool row, next to permission controls such as **Full access**. Toggle orchestration for all chats without leaving the conversation; the same saved value updates immediately in the settings page.
@@ -94,9 +94,9 @@ dsh plugin --profile web remove @local/oh-my-dsh
 ## Usage
 
 1. In DSH Web, open **Settings → Agent orchestration**.
-2. Choose the main-chat model, delegation style, concurrency cap, wait for subagent completion, and role models as needed, then click **Save**.
+2. Choose the main-chat model, delegation style, concurrency cap, subagent result aggregation, and role models as needed, then click **Save**.
 3. Use the **Orchestrator** chip in the composer tool row (next to **Full access** and similar controls) to toggle orchestration for all chats without leaving the conversation.
-4. Start a new chat and send a request. When useful, the orchestrator starts specialist roles with `delegate_role`. If role tasks are still running when it would finish, the main chat waits for them before ending the turn (a new message or stop releases the wait immediately) and integrates their results in the same turn.
+4. Start a new chat and send a request. When useful, the orchestrator starts specialist roles with `delegate_role`. After delegating, the main chat finishes its own output; once all running role tasks have completed and the main chat is idle, their results are inserted into the chat as one combined prompt and the main chat resumes in a new turn to verify and integrate them. If the main chat is busy with user input when the tasks complete, delivery waits until it becomes idle.
 5. Child runs and results are recorded in sessions like ordinary subagents and can be continued with follow-up messages.
 
 Settings are stored as DSH profile configuration (volatile fields). Disabling the plugin removes the orchestrator guidance and the `delegate_role` tool, while the saved configuration remains in the profile.
@@ -108,7 +108,7 @@ Settings are stored as DSH profile configuration (volatile fields). Disabling th
 | Enable agent orchestration | When off, removes the guidance and tool. Can also be toggled for all chats from the **Orchestrator** chip in the composer tool row. |
 | Delegation style | `balanced` (handle small tasks directly) or `delegate` (favor planning, implementing, and reviewing through roles). |
 | Concurrent role tasks | Maximum unsettled `delegate_role` tasks per main chat (1–32). DSH's own subagent capacity limit still applies separately. |
-| Wait for subagent completion before ending turn | On by default. Holds the main chat turn while role tasks are running and resumes with their results. Sending a new message or stopping the chat releases the wait immediately. |
+| Aggregate subagent results | On by default. After delegating, the main chat finishes its output; when all running role tasks have settled and the main chat is idle, their results are inserted into the chat as one prompt and the main chat resumes in a new turn to verify and integrate them. If the main chat is busy with user input, delivery waits until it becomes idle. Turning this off reverts to standard `delivery: 'parent'`, where each child completion notice wakes the main chat individually. |
 | Main-chat model | Model applied to new main chats. Use the DSH default when left unset. |
 | Per-role enable / model / reasoning effort | A role with no model selected inherits the main chat model. |
 | Additional orchestrator instructions | Free-form text appended to the main chat's orchestrator prompt. |

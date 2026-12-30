@@ -53,8 +53,8 @@ window.__ModuleLoader__.load({
         maxParallelLabel: 'Concurrent role tasks',
         maxParallelHint: "Maximum unsettled delegate_role tasks per main chat (1–32). DSH's subagent capacity limit still applies separately.",
         maxParallelInvalid: 'Enter a whole number from 1 to 32.',
-        waitForSubagentsLabel: 'Wait for subagent completion before ending turn',
-        waitForSubagentsHint: 'Holds the main chat turn while role tasks are running and resumes with their results. Sending a new message or stopping the chat releases the wait immediately.',
+        aggregateSubagentResultsLabel: 'Collect subagent results into one prompt',
+        aggregateSubagentResultsHint: 'The main chat finishes its output after delegating. When all running role tasks have finished, their results are inserted into the chat as one prompt and output resumes.',
         orchestratorModelLabel: 'Main-chat model',
         orchestratorModelHint: "Applied only when a new main chat starts. Existing chats keep the model chosen in the composer. Leave DSH's default to change nothing.",
         inheritOrchestratorModel: 'Use DSH default model',
@@ -129,8 +129,8 @@ window.__ModuleLoader__.load({
         maxParallelLabel: '并发角色任务数',
         maxParallelHint: '每个主聊天可同时保持未完成的 delegate_role 任务上限（1–32）。DSH 自身的子代理容量限制仍单独生效。',
         maxParallelInvalid: '请输入 1 到 32 的整数。',
-        waitForSubagentsLabel: '结束前等待子代理完成',
-        waitForSubagentsHint: '有角色任务运行时保持主聊天当前轮次，并在收到结果后继续整合。发送新消息或停止聊天会立即解除等待。',
+        aggregateSubagentResultsLabel: '汇总子代理结果并作为一条提示输入',
+        aggregateSubagentResultsHint: '委派后先让主聊天结束当前输出。所有运行中的角色任务完成后，将结果合并为一条提示插入聊天并恢复输出。',
         orchestratorModelLabel: '主聊天模型',
         orchestratorModelHint: '仅在新建主聊天时应用。已有聊天保留在输入框中选择的模型。保持 DSH 默认则不做更改。',
         inheritOrchestratorModel: '使用 DSH 默认模型',
@@ -205,8 +205,8 @@ window.__ModuleLoader__.load({
         maxParallelLabel: '同時実行するロールタスク数',
         maxParallelHint: 'メインチャットごとに未完了で保持できる `delegate_role` タスクの上限（1〜32）。DSH本体のサブエージェント容量制限は別途適用されます。',
         maxParallelInvalid: '1〜32の整数を入力してください。',
-        waitForSubagentsLabel: 'サブエージェント完了を待ってからターンを終える',
-        waitForSubagentsHint: 'ロールタスクの実行中はメインチャットのターン終了を保持し、結果が届いてから統合します。新しいメッセージの送信や停止操作ですぐ解除されます。',
+        aggregateSubagentResultsLabel: 'サブエージェントの結果をまとめてプロンプトに流す',
+        aggregateSubagentResultsHint: '委任後は先にメインチャットの出力を終え、実行中のロールタスクがすべて完了したら結果を1つのプロンプトとしてチャットに差し込み、出力を再開します。',
         orchestratorModelLabel: 'メインチャットのモデル',
         orchestratorModelHint: '新しく開始するメインチャットにのみ適用されます。既存チャットはコンポーザーで選んだモデルのままです。変更しない場合はDSHの既定モデルを選びます。',
         inheritOrchestratorModel: 'DSHの既定モデルを使う',
@@ -449,7 +449,7 @@ window.__ModuleLoader__.load({
       const maxParallel = Number(value.maxParallel)
       return {
         enabled: value.enabled !== false,
-        waitForSubagents: value.waitForSubagents !== false,
+        aggregateSubagentResults: value.aggregateSubagentResults !== false,
         delegationMode: value.delegationMode === 'delegate' ? 'delegate' : 'balanced',
         maxParallel: Number.isInteger(maxParallel) && maxParallel >= 1 && maxParallel <= MAX_PARALLEL ? maxParallel : 4,
         orchestratorModel: normalizeModel(value.orchestratorModel),
@@ -463,7 +463,7 @@ window.__ModuleLoader__.load({
     }
 
     const FIELD_PATHS = [
-      ['enabled'], ['delegationMode'], ['maxParallel'], ['waitForSubagents'],
+      ['enabled'], ['delegationMode'], ['maxParallel'], ['aggregateSubagentResults'],
       ['orchestratorModel', 'provider'], ['orchestratorModel', 'model'], ['orchestratorModel', 'reasoningEffort'],
       ...ROLE_IDS.flatMap(id => [
         ['roles', id, 'enabled'], ['roles', id, 'provider'],
@@ -1006,7 +1006,7 @@ window.__ModuleLoader__.load({
           return
         }
         const ops = []
-        for (const field of ['enabled', 'delegationMode', 'maxParallel', 'waitForSubagents', 'orchestratorModel', 'customInstructions']) {
+        for (const field of ['enabled', 'delegationMode', 'maxParallel', 'aggregateSubagentResults', 'orchestratorModel', 'customInstructions']) {
           const next = field === 'maxParallel' ? Number(draft.maxParallel) : draft[field]
           const actualValue = field === 'maxParallel' ? String(value[field]) : value[field]
           const nextComparable = field === 'maxParallel' ? String(next) : next
@@ -1245,20 +1245,20 @@ window.__ModuleLoader__.load({
             })),
           }),
         ]),
-        h('div', { key: 'wait', className: 'omd-field' }, [
+        h('div', { key: 'aggregate', className: 'omd-field' }, [
           h('label', { key: 'label', className: 'omd-check' }, [
             h('input', {
               key: 'control',
               type: 'checkbox',
-              checked: draft.waitForSubagents,
+              checked: draft.aggregateSubagentResults,
               disabled: controlsDisabled,
-              'aria-label': t('waitForSubagentsLabel'),
-              'aria-describedby': `${uid}-wait-hint`,
-              onChange: event => update(current => ({ ...current, waitForSubagents: event.target.checked })),
+              'aria-label': t('aggregateSubagentResultsLabel'),
+              'aria-describedby': `${uid}-aggregate-hint`,
+              onChange: event => update(current => ({ ...current, aggregateSubagentResults: event.target.checked })),
             }),
-            h('span', null, t('waitForSubagentsLabel')),
+            h('span', null, t('aggregateSubagentResultsLabel')),
           ]),
-          h('p', { key: 'hint', id: `${uid}-wait-hint`, className: 'omd-hint' }, t('waitForSubagentsHint')),
+          h('p', { key: 'hint', id: `${uid}-aggregate-hint`, className: 'omd-hint' }, t('aggregateSubagentResultsHint')),
         ]),
       ])
 

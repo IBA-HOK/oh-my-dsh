@@ -13,7 +13,7 @@ vm.runInNewContext(source, { window, console })
 
 function createHarness(initial = {}) {
   let value = structuredClone({
-    enabled: true, delegationMode: 'balanced', maxParallel: 4, waitForSubagents: true,
+    enabled: true, delegationMode: 'balanced', maxParallel: 4, aggregateSubagentResults: true,
     orchestratorModel: { provider: '', model: '', reasoningEffort: '' },
     roles: Object.fromEntries(['architect', 'implementer', 'reviewer', 'researcher'].map(id =>
       [id, { enabled: true, provider: '', model: '', reasoningEffort: '' }])),
@@ -160,22 +160,22 @@ test('disabling a role permits saving its stale effort while orchestration stays
   assert.equal(h.values().roles.architect.reasoningEffort, 'old')
 })
 
-test('waitForSubagents can be toggled and defaults to true for external values', async () => {
+test('aggregateSubagentResults can be toggled and defaults to true for external values', async () => {
   const h = createHarness()
   const renderer = await h.mount()
   const external = structuredClone(h.values())
-  delete external.waitForSubagents
+  delete external.aggregateSubagentResults
   await act(async () => { h.update(external) })
   await act(async () => {})
-  const checkbox = byLabel(renderer, 'waitForSubagentsLabel')
+  const checkbox = byLabel(renderer, 'aggregateSubagentResultsLabel')
   assert.equal(checkbox.props.checked, true)
   await act(async () => { checkbox.props.onChange({ target: { checked: false } }) })
   await act(async () => {})
-  assert.equal(byLabel(renderer, 'waitForSubagentsLabel').props.checked, false)
+  assert.equal(byLabel(renderer, 'aggregateSubagentResultsLabel').props.checked, false)
   await act(async () => { await renderer.root.find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }) })
   await act(async () => {})
   assert.equal(h.writes.length, 1)
-  assert.deepEqual(h.writes[0], [{ op: 'set', path: ['waitForSubagents'], value: false }])
+  assert.deepEqual(h.writes[0], [{ op: 'set', path: ['aggregateSubagentResults'], value: false }])
 })
 
 test('reset to defaults on an already-default form keeps Save disabled', async () => {
