@@ -70,6 +70,7 @@ function hasWarning(host, pattern) {
 
 function createAgent(id = 'root-1', header = { origin: undefined, parentSession: undefined }, options = {}) {
   const sections = new Map()
+  const tools = new Map()
   const selected = []
   const followups = []
   const disposers = []
@@ -90,9 +91,12 @@ function createAgent(id = 'root-1', header = { origin: undefined, parentSession:
     status: options.status ?? 'running',
     inbox: { nextStep: [], nextTurn: [] },
     followup(message) {
+      options.beforeFollowup?.(message)
       followups.push(message)
       agent.inbox.nextTurn.push(message)
+      options.afterFollowup?.(message)
     },
+    wake() { options.onWake?.() },
     session: {
       header: sessionHeader,
       requestHeader() {
@@ -100,6 +104,12 @@ function createAgent(id = 'root-1', header = { origin: undefined, parentSession:
       },
     },
     ctx: {
+      tools: {
+        register(definition) {
+          tools.set(definition.name, definition)
+          return () => tools.delete(definition.name)
+        },
+      },
       effect(callback) {
         const dispose = callback()
         let done = false
@@ -135,6 +145,7 @@ function createAgent(id = 'root-1', header = { origin: undefined, parentSession:
   return {
     agent,
     sections,
+    tools,
     selected,
     followups,
     dispose() { for (const off of [...disposers].reverse()) off() },
@@ -143,6 +154,7 @@ function createAgent(id = 'root-1', header = { origin: undefined, parentSession:
 
 function createHost(options = {}) {
   const tools = new Map()
+  const guards = new Set()
   const listeners = new Map()
   const cleanups = []
   const starts = []
@@ -167,6 +179,10 @@ function createHost(options = {}) {
       get: id => agents.map(entry => entry.agent).find(agent => agent.id === id),
     },
     tools: {
+      guard(check) {
+        guards.add(check)
+        return () => guards.delete(check)
+      },
       register(definition) {
         if (tools.has(definition.name)) throw new Error(`duplicate tool ${definition.name}`)
         tools.set(definition.name, definition)
@@ -198,7 +214,7 @@ function createHost(options = {}) {
         const result = options.deferredStarts === false ? Promise.resolve({ status: 'completed' }) : deferred()
         if (options.deferredStarts !== false) pending.push(result)
         return {
-          childId: `child-${starts.length}`,
+          childId: spec.childId ?? `child-${starts.length}`,
           name: spec.name ?? `${spec.label}-${starts.length}`,
           messageId: `message-${starts.length}`,
           result: result.promise,
@@ -233,6 +249,12 @@ function createHost(options = {}) {
     ctx,
     config,
     tools,
+    checkGuards(exec) {
+      for (const guard of guards) {
+        const denial = guard(exec)
+        if (denial !== undefined) return denial
+      }
+    },
     starts,
     pending,
     agents,
@@ -240,8 +262,8 @@ function createHost(options = {}) {
     warnings,
     failNextStart() { failNextStart = true },
     failNextToolUnregister() { failNextToolUnregister = true },
-    async emit(event, payload) {
-      for (const listener of [...(listeners.get(event) ?? [])]) await listener(payload)
+    async emit(event, ...args) {
+      for (const listener of [...(listeners.get(event) ?? [])]) await listener(...args)
     },
     dispose() {
       for (const cleanup of [...cleanups].reverse()) cleanup()
@@ -848,6 +870,7 @@ test('OMO batch mode collects all role results and injects one prompt only after
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(root.followups.length, 0)
   assert.match(root.sections.get('oh-my-dsh:orchestrator').text(), /Active role tasks right now: 0\/4/)
+  assert.match(root.sections.get('oh-my-dsh:orchestrator').text(), /Results awaiting delivery: 3/)
 
   // Main finishes its turn -> agent/status idle triggers one consolidated prompt.
   root.agent.status = 'idle'
@@ -856,6 +879,8 @@ test('OMO batch mode collects all role results and injects one prompt only after
   assert.equal(root.followups.length, 1)
   const message = root.followups[0]
   assert.equal(message.role, 'user')
+  assert.equal(message.source.kind, 'oh-my-dsh-batch')
+  assert.equal(message.source.form, 'notice')
   assert.equal(typeof message.id, 'string')
   const text = message.content[0].text
   assert.match(text, /all 3 delegated role task\(s\)/)
@@ -865,6 +890,107 @@ test('OMO batch mode collects all role results and injects one prompt only after
   assert.match(text, /alpha findings/)
   assert.match(text, /beta findings/)
   assert.match(text, /gamma findings/)
+  assert.ok(text.includes(`Batch ID: ${message.id}`))
+  const ack = root.tools.get('ack_role_batch')
+  const args = { batchId: message.id }
+  await assert.rejects(ack.execute(args, exec), /No delivered/)
+  root.agent.inbox.nextTurn.shift()
+  await assert.rejects(ack.execute(args, exec), /No delivered/)
+  await host.emit('session/event', root.agent.session, { type: 'user/message', data: message })
+  assert.match(root.sections.get('oh-my-dsh:orchestrator').text(), /Delivered batches awaiting verification: 1/)
+  await assert.rejects(ack.execute(args, { agent: createAgent('another-root').agent }), /No delivered/)
+  host.config.enabled.set(false)
+  assert.match(root.sections.get('oh-my-dsh:orchestrator').text(), /Delivered batches awaiting verification: 1/)
+  assert.match(await ack.execute(args, exec), /3 verified/)
+  assert.equal(root.sections.get('oh-my-dsh:orchestrator').text(), '')
+  await assert.rejects(ack.execute(args, exec), /No delivered/)
+  host.dispose()
+})
+
+test('aggregate child guard runs before the activation receipt and protects only ordinary root messages', async () => {
+  const root = createAgent('guard-root')
+  const call = (childId, agent, message) => ({
+    name: 'send_message', agent: { id: childId }, arguments: { agent, message },
+  })
+  const host = createHost({ beforeStart(spec) {
+    assert.ok(spec.childId)
+    assert.match(spec.prompt[0].text, /closing assistant response automatically/)
+    assert.match(host.checkGuards(call(spec.childId, 'lead', 'Finished.')), /batches routine reports/)
+    assert.match(host.checkGuards(call(spec.childId, root.agent.id, 'Working.')), /batches routine reports/)
+    assert.match(host.checkGuards(call(spec.childId, 'lead', '[URGENT] ')), /batches routine reports/)
+    assert.equal(host.checkGuards(call(spec.childId, 'lead', '[BLOCKER] Need the API contract.')), undefined)
+    assert.equal(host.checkGuards(call(spec.childId, root.agent.id, '[URGENT] Stop using this branch.')), undefined)
+    assert.equal(host.checkGuards(call(spec.childId, 'sibling', 'Can we agree on the API?')), undefined)
+    assert.equal(host.checkGuards(call('normal-child', 'lead', 'Finished.')), undefined)
+  } })
+  host.agents.push(root)
+  await host.tools.get('delegate_role').execute({ role: 'researcher', task: 'Example' }, { agent: root.agent, signal: signal() })
+  const [{ childId }] = host.starts
+  host.pending[0].resolve(completedResult('Closing report'))
+  await flush()
+  assert.equal(host.checkGuards(call(childId, 'lead', 'Follow-up on a later turn.')), undefined)
+  host.dispose()
+})
+
+test('batch delivery retries before admission with a stable ID', async () => {
+  const attempted = []
+  const host = createHost()
+  const root = createAgent('retry-root', undefined, {
+    status: 'idle',
+    beforeFollowup(message) {
+      attempted.push(message.id)
+      if (attempted.length === 1) throw new Error('temporary persistence failure')
+    },
+  })
+  host.agents.push(root)
+  await host.tools.get('delegate_role').execute({ role: 'researcher', task: 'Example' }, { agent: root.agent, signal: signal() })
+  host.pending[0].resolve(completedResult('retained after failure'))
+  await waitUntil(() => root.followups.length === 1)
+  assert.deepEqual(attempted, [root.followups[0].id, root.followups[0].id])
+  assert.match(root.followups[0].content[0].text, /retained after failure/)
+  assert.ok(hasWarning(host, /failed to inject/))
+  host.dispose()
+})
+
+test('a throw after inbox admission wakes the queued batch without duplicating it', async () => {
+  let wakes = 0
+  const host = createHost()
+  const root = createAgent('accepted-root', undefined, {
+    status: 'idle',
+    afterFollowup() { throw new Error('inbox observer failed') },
+    onWake() { wakes++ },
+  })
+  host.agents.push(root)
+  await host.tools.get('delegate_role').execute({ role: 'researcher', task: 'Example' }, { agent: root.agent, signal: signal() })
+  host.pending[0].resolve(completedResult('already accepted'))
+  await waitUntil(() => wakes === 1)
+  assert.equal(root.followups.length, 1)
+  assert.equal(root.agent.inbox.nextTurn.length, 1)
+  host.dispose()
+})
+
+test('cancelling before message admission retains the batch without automatically waking the chat', async () => {
+  const host = createHost()
+  const root = createAgent('cancel-root', undefined, { status: 'idle' })
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  const exec = { agent: root.agent, signal: signal() }
+  await host.tools.get('delegate_role').execute({ role: 'researcher', task: 'Example' }, exec)
+  host.pending[0].resolve(completedResult('retained after stop'))
+  await waitUntil(() => root.followups.length === 1)
+  const [message] = root.followups
+  const args = { batchId: message.id }
+  root.agent.inbox.nextTurn.shift()
+  await host.emit('session/event', root.agent.session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  await host.emit('agent/status', { agent: root.agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 280))
+  assert.equal(root.followups.length, 1)
+  await assert.rejects(root.tools.get('ack_role_batch').execute(args, exec), /No delivered/)
+  await host.emit('session/event', root.agent.session, { type: 'user/message', data: { source: { kind: 'user' } } })
+  await host.emit('agent/status', { agent: root.agent, status: 'idle' })
+  await waitUntil(() => root.followups.length === 2)
+  assert.equal(root.followups[1].id, message.id)
+  assert.match(root.followups[1].content[0].text, /retained after stop/)
   host.dispose()
 })
 
@@ -903,6 +1029,8 @@ test('aggregateSubagentResults false uses parent delivery and injects no batch p
   assert.match(tool.description, /separate completion notice/)
   await tool.execute({ role: 'researcher', task: 'Standard delivery.' }, { agent: root.agent, signal: signal() })
   assert.equal(host.starts[0].delivery, 'parent')
+  assert.equal(host.starts[0].childId, undefined)
+  assert.doesNotMatch(host.starts[0].prompt[0].text, /closing assistant response automatically/)
   host.pending[0].resolve(completedResult('native notice result'))
   await flush()
   await new Promise(resolve => setTimeout(resolve, 300))
@@ -939,6 +1067,28 @@ test('a finished batch ready for an idle chat is not held back by a newly starte
   host.pending[1].resolve(completedResult('wave two output'))
   await waitUntil(() => root.followups.length === 2)
   assert.match(root.followups[1].content[0].text, /wave two output/)
+  host.dispose()
+})
+
+test('a partial result while idle does not split outstanding work into separate batches', async () => {
+  const host = createHost()
+  const root = createAgent('partial-root')
+  host.agents.push(root)
+  const tool = host.tools.get('delegate_role')
+  const exec = { agent: root.agent, signal: signal() }
+  await tool.execute({ role: 'researcher', task: 'First' }, exec)
+  await tool.execute({ role: 'implementer', task: 'Second' }, exec)
+  root.agent.status = 'idle'
+  host.pending[0].resolve(completedResult('first part'))
+  await flush()
+  root.agent.status = 'running'
+  await tool.execute({ role: 'reviewer', task: 'Also review' }, exec)
+  root.agent.status = 'idle'
+  host.pending[1].resolve(completedResult('second part'))
+  await flush()
+  host.pending[2].resolve(completedResult('review part'))
+  await waitUntil(() => root.followups.length === 1)
+  assert.match(root.followups[0].content[0].text, /all 3 delegated role task/)
   host.dispose()
 })
 

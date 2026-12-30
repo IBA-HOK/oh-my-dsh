@@ -115,6 +115,13 @@ Settings are stored as DSH profile configuration (volatile fields). Disabling th
 
 You cannot save a configuration that enables orchestration while every role is disabled: the settings page warns and blocks saving. To stop using roles, turn orchestration itself off.
 
+## Batch notices and verification
+
+- Aggregated results appear in chat as a plugin-generated notice, not as human input.
+- In batch mode, children cannot send routine progress or completion messages directly to the main chat. They write their handoff in their closing response. Messages that need immediate action start with `[BLOCKER] ` or `[URGENT] `. Peer messaging still works.
+- The main chat distinguishes results awaiting delivery from delivered batches awaiting verification. It records verification and integration with `ack_role_batch`. Its instructions defer completion reports and releases until then; the plugin does not block external commands.
+- Transient delivery errors are retried while the plugin is running. Undelivered and unacknowledged batch state is kept in memory and is not recovered after a restart.
+
 ## Limitations and notes
 
 - Main-chat model selection applies only to new root chats created after the plugin is enabled. Existing or resumed chats keep their current model.
