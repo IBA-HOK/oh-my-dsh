@@ -39,6 +39,7 @@ function createConfig(options = {}) {
     enabled: ref(true, 'enabled'),
     delegationMode: ref('balanced', 'delegationMode'),
     maxParallel: ref(4, 'maxParallel'),
+    waitForSubagents: ref(options.waitForSubagents ?? true, 'waitForSubagents'),
     orchestratorModel: ref({ provider: '', model: '', reasoningEffort: '' }, 'orchestratorModel'),
     roles: ref({
       architect: createRole(),
@@ -85,6 +86,7 @@ function createAgent(id = 'root-1', header = { origin: undefined, parentSession:
   const agent = {
     id,
     options: agentOptions,
+    inbox: { nextStep: [], nextTurn: [] },
     session: {
       header: sessionHeader,
       requestHeader() {
@@ -177,6 +179,11 @@ function createHost(options = {}) {
       },
       async startActivation(spec) {
         starts.push(spec)
+        if (typeof options.beforeStart === 'function') {
+          const custom = await options.beforeStart(spec, starts.length)
+          if (custom instanceof Error) throw custom
+          if (custom !== undefined) return custom
+        }
         if (failNextStart) {
           failNextStart = false
           throw new Error('start failed')
@@ -190,6 +197,9 @@ function createHost(options = {}) {
           result: result.promise,
           dispose: async () => {},
         }
+      },
+      capacityOf() {
+        return options.capacityOf?.() ?? { running: 0, limit: 8 }
       },
     },
     get(service) {
@@ -243,6 +253,7 @@ test('Config declares the expected defaults and volatile fields', () => {
   assert.equal(resolved.enabled.get(), true)
   assert.equal(resolved.delegationMode.get(), 'balanced')
   assert.equal(resolved.maxParallel.get(), 4)
+  assert.equal(resolved.waitForSubagents.get(), true)
   assert.deepEqual(resolved.orchestratorModel.get(), { provider: '', model: '', reasoningEffort: '' })
   const roles = resolved.roles.get()
   assert.deepEqual(Object.keys(roles).sort(), ['architect', 'implementer', 'researcher', 'reviewer'])
@@ -264,6 +275,10 @@ test('main-chat prompt is installed only for roots and follows configuration', a
   assert.match(text, /`architect`/)
   assert.match(text, /at most 4 role task/)
   assert.match(text, /Delegation style: balanced/)
+  assert.match(text, /Do not redo or edit files/)
+  assert.match(text, /Never give your final answer/)
+  assert.match(text, /Active role tasks right now: 0\/4/)
+  assert.match(text, /throughout long sessions/)
 
   host.config.delegationMode.set('delegate')
   host.config.maxParallel.set(2)
@@ -776,4 +791,300 @@ test('cleanup failures are logged and do not stop remaining cleanup', async () =
     ['architect', 'implementer', 'researcher'],
   )
   toolHost.dispose()
+})
+
+async function settlesWithin(promise, ms = 1000) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('promise did not settle within timeout')), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+test('turn-stopping holds a root turn with running role tasks and releases on completion notices', async () => {
+  const host = createHost()
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  const tool = host.tools.get('delegate_role')
+  await tool.execute({ role: 'researcher', task: 'Investigate APIs.' }, { agent: root.agent, signal: signal() })
+  assert.match(root.sections.get('oh-my-dsh:orchestrator').text(), /Active role tasks right now: 1\/4 — researcher-1 \(researcher\)/)
+
+  let holdDone = false
+  const holding = host.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() })
+    .then(() => { holdDone = true })
+  await flush()
+  assert.equal(holdDone, false)
+
+  const notice = {
+    id: 'notice-1',
+    role: 'user',
+    content: [{ type: 'text', text: 'research finished' }],
+    source: { kind: 'subagent-settled' },
+  }
+  root.agent.inbox.nextStep.push(notice)
+  const inboxEvent = host.emit('agent/inbox/inserted', { agent: root.agent, message: notice })
+  host.pending[0].resolve({ status: 'completed' })
+  await inboxEvent
+  await holding
+  assert.equal(holdDone, true)
+  assert.equal(root.agent.inbox.nextStep.length, 1)
+  await flush()
+  assert.match(root.sections.get('oh-my-dsh:orchestrator').text(), /Active role tasks right now: 0\/4/)
+  host.dispose()
+})
+
+test('human user input bypasses the interrupted and next follow-up hold and abort releases immediately', async () => {
+  const host = createHost()
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  const tool = host.tools.get('delegate_role')
+  await tool.execute({ role: 'implementer', task: 'Build feature.' }, { agent: root.agent, signal: signal() })
+
+  const holding = host.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() })
+  await flush()
+  const userMessage = {
+    id: 'user-msg-1',
+    role: 'user',
+    content: [{ type: 'text', text: 'Change of plan.' }],
+    source: { kind: 'user' },
+  }
+  root.agent.inbox.nextStep.push(userMessage)
+  const inboxEvent = host.emit('agent/inbox/inserted', { agent: root.agent, message: userMessage })
+  await settlesWithin(Promise.all([holding, inboxEvent]))
+  assert.equal(host.pending.length, 1) // task is still running
+
+  // Neither the interrupted turn nor the next (queued follow-up) turn is held
+  // again for unrelated background children after user input.
+  root.agent.inbox.nextStep.length = 0
+  await settlesWithin(host.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() }))
+
+  root.agent.inbox.nextTurn.push({ ...userMessage, id: 'user-msg-2' })
+  await settlesWithin(host.emit('agent/turn-stopping', { agent: root.agent, turn: 2, signal: signal() }))
+  root.agent.inbox.nextTurn.length = 0
+
+  // Once past the user-interruption window, later turns still hold until abort.
+  const controller = new AbortController()
+  let abortedHoldDone = false
+  const laterHold = host.emit('agent/turn-stopping', { agent: root.agent, turn: 3, signal: controller.signal })
+    .then(() => { abortedHoldDone = true })
+  await flush()
+  assert.equal(abortedHoldDone, false)
+  controller.abort()
+  await settlesWithin(laterHold)
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
+})
+
+test('disabling waitForSubagents or orchestration mid-hold releases the active hold immediately', async () => {
+  const host = createHost()
+  const root = createAgent('toggle-root')
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.tools.get('delegate_role').execute({ role: 'researcher', task: 'Research.' }, { agent: root.agent, signal: signal() })
+
+  const firstHold = host.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() })
+  await flush()
+  host.config.waitForSubagents.set(false)
+  await settlesWithin(firstHold)
+  assert.equal(root.agent.inbox.nextStep.length, 0)
+
+  host.config.waitForSubagents.set(true)
+  const secondHold = host.emit('agent/turn-stopping', { agent: root.agent, turn: 2, signal: signal() })
+  await flush()
+  host.config.enabled.set(false)
+  await settlesWithin(secondHold)
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
+})
+
+test('rejected activation.result also releases an active hold and its slot', async () => {
+  const host = createHost()
+  host.config.maxParallel.set(1)
+  const root = createAgent('reject-root')
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  const tool = host.tools.get('delegate_role')
+  await tool.execute({ role: 'reviewer', task: 'Review.' }, { agent: root.agent, signal: signal() })
+  const holding = host.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() })
+  await flush()
+  host.pending[0].reject(new Error('capture failed'))
+  await settlesWithin(holding)
+  const next = await tool.execute({ role: 'reviewer', task: 'Retry.' }, { agent: root.agent, signal: signal() })
+  assert.equal(next.role, 'reviewer')
+  host.pending[1].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
+})
+
+test('turn hold respects waitForSubagents, orchestration enabled flag, and root-only scope', async () => {
+  const unheld = createHost({ waitForSubagents: false })
+  const root = createAgent()
+  unheld.agents.push(root)
+  await unheld.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await unheld.tools.get('delegate_role').execute({ role: 'reviewer', task: 'Review.' }, { agent: root.agent, signal: signal() })
+  await settlesWithin(unheld.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() }))
+  unheld.pending[0].resolve({ status: 'completed' })
+  await flush()
+  unheld.dispose()
+
+  const host = createHost()
+  const mainRoot = createAgent('main')
+  const child = createAgent('child', { origin: 'subagent', parentSession: 'main' })
+  host.agents.push(mainRoot, child)
+  await host.emit('agent/created', { agent: mainRoot.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: child.agent, source: 'startup' })
+  await settlesWithin(host.emit('agent/turn-stopping', { agent: child.agent, turn: 1, signal: signal() }))
+
+  await host.tools.get('delegate_role').execute({ role: 'reviewer', task: 'Review main.' }, { agent: mainRoot.agent, signal: signal() })
+  host.config.enabled.set(false)
+  await settlesWithin(host.emit('agent/turn-stopping', { agent: mainRoot.agent, turn: 1, signal: signal() }))
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
+})
+
+test('root disposal clears live task records and concurrency reservations', async () => {
+  const host = createHost()
+  host.config.maxParallel.set(1)
+  const rootA = createAgent('root-a')
+  const rootB = createAgent('root-b')
+  host.agents.push(rootA, rootB)
+  await host.emit('agent/created', { agent: rootA.agent, source: 'startup' })
+  await host.emit('agent/created', { agent: rootB.agent, source: 'startup' })
+  const tool = host.tools.get('delegate_role')
+  const execA = { agent: rootA.agent, signal: signal() }
+  await tool.execute({ role: 'researcher', task: 'Long scan.' }, execA)
+  await assert.rejects(tool.execute({ role: 'researcher', task: 'Another.' }, execA), /concurrency limit reached \(1\/1\).*Active role tasks:/)
+
+  const holding = host.emit('agent/turn-stopping', { agent: rootA.agent, turn: 1, signal: signal() })
+  await host.emit('agent/disposed', { agent: rootA.agent })
+  await settlesWithin(holding)
+  assert.match(rootA.sections.get('oh-my-dsh:orchestrator').text(), /Active role tasks right now: 0\/1/)
+  const forB = await tool.execute({ role: 'researcher', task: 'Other root.' }, { agent: rootB.agent, signal: signal() })
+  assert.equal(forB.role, 'researcher')
+  host.pending[0].resolve({ status: 'completed' })
+  host.pending[1].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
+})
+
+test('realistic agent-scope unwind before agent/disposed still releases an in-flight hold', async () => {
+  const host = createHost()
+  const root = createAgent('unwinding-root')
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.tools.get('delegate_role').execute({ role: 'researcher', task: 'Scan.' }, { agent: root.agent, signal: signal() })
+
+  const holding = host.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() })
+  await flush()
+  // AgentLoop unwinds agent.ctx registrations before emitting agent/disposed.
+  root.dispose()
+  host.agents.splice(host.agents.indexOf(root), 1)
+  await host.emit('agent/disposed', { agent: root.agent })
+  await settlesWithin(holding)
+  assert.equal(root.sections.size, 0)
+  // Task results settling afterwards are harmless no-ops.
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
+})
+
+test('unloading the plugin while a hold is active releases the hold and removes listeners', async () => {
+  const host = createHost()
+  const root = createAgent('unload-root')
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  await host.tools.get('delegate_role').execute({ role: 'reviewer', task: 'Review.' }, { agent: root.agent, signal: signal() })
+  const holding = host.emit('agent/turn-stopping', { agent: root.agent, turn: 1, signal: signal() })
+  await flush()
+  host.dispose()
+  await settlesWithin(holding)
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+})
+
+test('duplicate child names retry with unused suffixes and runtime fallback', async () => {
+  const duplicate = () => {
+    const error = new Error('agent name is already used by another subagent you created; choose another name')
+    error.code = 'DUPLICATE_AGENT_NAME'
+    return error
+  }
+  const host = createHost({
+    beforeStart(spec) {
+      if (spec.name === 'reviewer') return duplicate()
+      return undefined
+    },
+  })
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  const tool = host.tools.get('delegate_role')
+  const exec = { agent: root.agent, signal: signal() }
+  const first = await tool.execute({ role: 'reviewer', task: 'First review.', name: 'reviewer' }, exec)
+  assert.equal(first.name, 'reviewer-2')
+  assert.equal(host.starts[0].name, 'reviewer')
+  assert.equal(host.starts[1].name, 'reviewer-2')
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
+
+  const fallback = createHost({
+    beforeStart(spec) {
+      if (spec.name !== undefined) return duplicate()
+      return undefined
+    },
+  })
+  const fallbackRoot = createAgent()
+  fallback.agents.push(fallbackRoot)
+  await fallback.emit('agent/created', { agent: fallbackRoot.agent, source: 'startup' })
+  const fallbackValue = await fallback.tools.get('delegate_role').execute(
+    { role: 'researcher', task: 'Investigate.', name: 'taken' },
+    { agent: fallbackRoot.agent, signal: signal() },
+  )
+  assert.equal(fallbackValue.name, 'researcher-5')
+  assert.equal('name' in fallback.starts.at(-1), false)
+  fallback.pending[0].resolve({ status: 'completed' })
+  await flush()
+  fallback.dispose()
+})
+
+test('DSH activation capacity failures report tree capacity and release reserved slot', async () => {
+  let failOnce = true
+  const host = createHost({
+    capacityOf: () => ({ running: 8, limit: 8 }),
+    beforeStart() {
+      if (failOnce) {
+        failOnce = false
+        const error = new Error('subagent limit reached (active child limit: 8)')
+        error.code = 'ACTIVATION_LIMIT_REACHED'
+        return error
+      }
+      return undefined
+    },
+  })
+  host.config.maxParallel.set(1)
+  const root = createAgent()
+  host.agents.push(root)
+  await host.emit('agent/created', { agent: root.agent, source: 'startup' })
+  const tool = host.tools.get('delegate_role')
+  const exec = { agent: root.agent, signal: signal() }
+  await assert.rejects(
+    tool.execute({ role: 'researcher', task: 'First attempt.' }, exec),
+    /DSH subagent capacity is full.*DSH subagent tree capacity is 8\/8/,
+  )
+  const value = await tool.execute({ role: 'researcher', task: 'Second attempt.' }, exec)
+  assert.equal(value.role, 'researcher')
+  host.pending[0].resolve({ status: 'completed' })
+  await flush()
+  host.dispose()
 })
